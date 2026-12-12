@@ -218,7 +218,7 @@ impl Threadbear {
         if self.new_thread.creating {
             return;
         }
-        if !self.connected() {
+        if !self.can_act() {
             self.new_thread.error = Some(
                 "Not connected to the runner, so that wasn't sent. It's still in the box."
                     .to_owned(),
@@ -276,13 +276,13 @@ impl Threadbear {
         self.new_thread.error = None;
         crate::activity::sent(None, images.len(), 0, false);
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "threads.create", params);
         let runner_name = runner
             .as_deref()
             .map(|id| self.runner_name_of(id))
             .or_else(|| service.as_deref().map(|id| self.service_name_of(id)));
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, "threads.create", params).await;
+            let res = going.await;
             // On a virtual runner, the thread is its box's runner's.
             let runner = runner.or_else(|| {
                 service.and_then(|_| {
@@ -382,8 +382,10 @@ impl Threadbear {
         thread.runner_id = runner.clone();
         if runner.is_some() {
             // A relayed one waits for the sidebar table's row, listed as
-            // that runner's meanwhile.
-            self.remote.made.insert(thread.id.clone());
+            // that runner's meanwhile (with bounded TTL).
+            self.remote
+                .made
+                .note_created(thread.id.clone(), crate::now_ms());
         }
         let id = thread.id.clone();
         self.threads.insert(id.clone(), std::sync::Arc::new(thread));
@@ -411,7 +413,12 @@ impl Threadbear {
     /// A chip's change to the draft (`AppModel.newThread*` setters), from the
     /// same params a thread's chip would send to `threads.update`.
     pub(crate) fn change_new_draft(&mut self, params: &Value, cx: &mut Context<Self>) {
+        use threadbear_core::user_prefs::{LastPickerPrefs, UserPrefsPatch};
         let logins = self.draft_logins();
+        let before_picker =
+            LastPickerPrefs::from_remembered_for_pools(&self.new_thread.prefs.remembered, |id| {
+                self.logins.pool(id).is_some_and(|p| !p.folders.is_empty())
+            });
         if let Some(mode) = params["permissionMode"].as_str() {
             self.new_thread.picks.permission = Some(mode.to_owned());
             self.new_thread.prefs.remembered.set_permission(mode);
@@ -429,10 +436,11 @@ impl Threadbear {
             self.new_thread.picks.account = None;
             self.new_thread.picks.pool = Some(pool.to_owned());
             self.new_thread.picks.provider = provider.clone();
+            let folder_kept = logins.pool(pool).is_some_and(|p| !p.folders.is_empty());
             self.new_thread
                 .prefs
                 .remembered
-                .used_pool(pool, provider.as_deref());
+                .used_pool(pool, folder_kept, provider.as_deref());
         }
         let provider = self.with_draft(&logins, |d| d.provider());
         if let Some(model) = params.get("model") {
@@ -448,6 +456,23 @@ impl Threadbear {
                 .set_effort(&provider, effort.as_str());
         }
         self.new_thread.save();
+        let after_picker =
+            LastPickerPrefs::from_remembered_for_pools(&self.new_thread.prefs.remembered, |id| {
+                self.logins.pool(id).is_some_and(|p| !p.folders.is_empty())
+            });
+        if after_picker != before_picker {
+            self.save_user_prefs(
+                UserPrefsPatch {
+                    last_picker: Some(after_picker),
+                    ..Default::default()
+                },
+                UserPrefsPatch {
+                    last_picker: Some(before_picker),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1070,6 +1095,7 @@ impl Threadbear {
         match icon {
             Some(icon) if icon.image_path.is_some() => img(crate::fit_picture::icon_source(
                 icon.image_path.as_deref().unwrap_or_default(),
+                Some(side),
             ))
             .size(px(side))
             .rounded(px(4.))

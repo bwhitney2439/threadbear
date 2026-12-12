@@ -11,6 +11,9 @@ const runSchema = z.object({
   status: z.enum(runStates),
   summary: z.string().optional(),
   brief: z.string(),
+  // The coordinator's saved mode as it sent the brief: the most access
+  // the helper may have when the brief, or a carry-on of it, reaches its agent.
+  ceiling: z.enum(['ask', 'auto', 'full', 'plan']).optional(),
   updatedAt: z.string(),
   // Registry only (not in the view): an interrupted run a runner stop cut
   // off, for the next runner to carry on by itself (`update`: a handover or a
@@ -20,13 +23,16 @@ const runSchema = z.object({
   // how many of those in a row came after a crash.
   restartResumes: z.number().int().nonnegative().optional(),
   crashResumes: z.number().int().nonnegative().optional(),
+  // Updates sent while the run was active may still be waiting in the CLI
+  // when it is stopped. The restart recap carries them with their ceilings.
+  updates: z.array(z.object({ text: z.string(), ceiling: z.enum(['ask', 'auto', 'full', 'plan']) })).optional(),
+  updateWithheld: z.literal(true).optional(),
 });
 const taskStates = ['todo', 'working', 'blocked', 'review', 'done'] as const;
 export type LegacyTaskState = typeof taskStates[number];
 export const loopKinds = ['user_question', 'waiting_on_user'] as const;
 const loopStates = ['open', 'answered', 'closed'] as const;
 export type LoopKind = typeof loopKinds[number];
-export type LoopState = typeof loopStates[number];
 
 const nonblank = z.string().trim().min(1);
 const idSchema = z.string().refine((id) => id.trim().length > 0, 'Missing identity');
@@ -64,7 +70,8 @@ const decisionSchema = z.object({
   answer: nonblank.max(4000).optional(),
 });
 const detailsSchema = z.object({
-  owner: ownerSchema, now: nonblank.max(1000).optional(), doneWhen: nonblank.max(1000).optional(),
+  owner: ownerSchema, now: nonblank.max(1000).optional(),
+  doneWhen: z.string().trim().refine((value) => value.length > 0 && value.length <= 1000, 'doneWhen must contain 1 to 1000 characters.').optional(),
   source: sourceSchema.optional(), workItemId: idSchema.optional(), parentTaskId: idSchema.optional(),
   due: dueSchema.optional(), state: z.literal('postponed').optional(),
   openState: z.enum(['working', 'waiting']).optional(),
@@ -114,7 +121,7 @@ const recordSchema = z.object({
   // the coordinator's turn that reads one finishes (observe). `sentAs` is the
   // turn it went as; `attempt` counts sends. No cap here: a registry that
   // fails to parse stops the runner, so onHelperTurn bounds it instead.
-  reports: z.array(z.object({ id: z.string(), text: z.string(), at: z.string().optional(), attempt: z.number().int().optional(), sentAs: z.string().optional() }).passthrough()).optional(),
+  reports: z.array(z.object({ id: z.string(), text: z.string(), at: z.string().optional(), attempt: z.number().int().optional(), sentAs: z.string().optional(), ceiling: z.enum(['full', 'ask', 'auto', 'plan']).optional(), outside: z.string().optional() }).passthrough()).optional(),
   // Set with helper runs a restart or handover interrupted, cleared once the
   // coordinator is woken for them (start()): saved, so a crash or a handover
   // before that wake doesn't lose it.
@@ -124,7 +131,7 @@ const recordSchema = z.object({
 }).passthrough();
 
 export type Coordinator = z.infer<typeof recordSchema>;
-export type LegacyTask = Coordinator['tasks'][number];
+type LegacyTask = Coordinator['tasks'][number];
 type BackingTask = LegacyTask | CoordinatorLoop;
 
 export function defaultTaskDetails(): TaskDetails {
@@ -294,7 +301,7 @@ export function boardView(row: Coordinator) {
   return { workItems, tasks };
 }
 
-const publicRunSchema = runSchema.omit({ brief: true, restart: true, restartResumes: true, crashResumes: true });
+const publicRunSchema = runSchema.omit({ brief: true, restart: true, restartResumes: true, crashResumes: true, updates: true, updateWithheld: true });
 const publicDeskSchema = recordSchema.pick({
   projectId: true, threadId: true, state: true, charter: true, interests: true,
   updatedAt: true, wakeAt: true, selectedTaskId: true,

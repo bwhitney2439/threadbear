@@ -34,12 +34,16 @@ pub enum Page {
     Scheduled,
     Projects,
     Librarian,
+    Recipes,
     /// Settings, on one of its sections (its name, "keyboard") or as it was.
     Settings(Option<String>),
     Usage,
     Updates,
     Connectors,
     Runners,
+    /// A runner's screen (experiment runnerScreens), by the runner's id:
+    /// opens its address in the browser.
+    Screen(String),
 }
 
 impl Page {
@@ -49,12 +53,14 @@ impl Page {
             Page::Scheduled => "scheduled".into(),
             Page::Projects => "projects".into(),
             Page::Librarian => "librarian".into(),
+            Page::Recipes => "recipes".into(),
             Page::Settings(None) => "settings".into(),
             Page::Settings(Some(tab)) => format!("settings.{tab}"),
             Page::Usage => "usage".into(),
             Page::Updates => "updates".into(),
             Page::Connectors => "connectors".into(),
             Page::Runners => "runners".into(),
+            Page::Screen(id) => format!("screen.{id}"),
         }
     }
 
@@ -64,11 +70,13 @@ impl Page {
             Page::Scheduled => "clock",
             Page::Projects => "square.stack.3d.up",
             Page::Librarian => "books.vertical",
+            Page::Recipes => "book",
             Page::Settings(_) => "gearshape",
             Page::Usage => "gauge.with.dots.needle.33percent",
             Page::Updates => "arrow.down.circle",
             Page::Connectors => "powerplug",
             Page::Runners => "server.rack",
+            Page::Screen(_) => "display",
         }
     }
 }
@@ -87,6 +95,9 @@ pub enum Target {
         project: Option<String>,
     },
     Page(Page),
+    /// The librarian's own row (ask_box.rs): asks which thread the words
+    /// describe rather than opening anything.
+    Ask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,15 +106,20 @@ pub enum Kind {
     Thread,
     Project,
     App,
+    /// "Ask the librarian" and "Looking…" (ask_box.rs). The threads it finds
+    /// are `Thread`s.
+    Ask,
 }
 
 impl Kind {
-    fn group(self) -> &'static str {
+    /// The heading its entries go under.
+    pub const fn group(self) -> &'static str {
         match self {
             Kind::Panel => "Panels",
             Kind::Thread => "Threads",
             Kind::Project => "Projects",
             Kind::App => "App",
+            Kind::Ask => "Librarian",
         }
     }
 
@@ -113,7 +129,7 @@ impl Kind {
             Kind::Panel => Some("panel"),
             Kind::Thread => Some("thread"),
             Kind::Project => Some("project"),
-            Kind::App => None,
+            Kind::App | Kind::Ask => None,
         }
     }
 }
@@ -136,12 +152,20 @@ pub struct Item {
     /// (`name_fit`). The pick goes to the best of these, so "usage" picks
     /// Usage over a thread that only mentions the word, as a launcher does.
     pub named: u8,
+    /// A line under the title: the librarian's words on where a thread it
+    /// found is up to (ask_box.rs). None for everything else.
+    pub brief: Option<String>,
+    /// A thread the librarian found but wouldn't bet on, drawn dimmer.
+    pub maybe: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub title: &'static str,
     pub items: Vec<Item>,
+    /// A line under the entries that can't be picked: the librarian finding
+    /// nothing, or why it couldn't answer (ask_box.rs).
+    pub note: Option<String>,
 }
 
 /// One of the app's pages, as the app offers it now: only the ones it has
@@ -269,6 +293,8 @@ impl Catalog {
                         project,
                     },
                     named: 0,
+                    brief: None,
+                    maybe: false,
                 };
                 panels.push((item, (*thread).clone()));
             }
@@ -290,6 +316,8 @@ impl Catalog {
                     symbol: "text.alignleft",
                     target: Target::Thread(t.id.clone()),
                     named: 0,
+                    brief: None,
+                    maybe: false,
                 };
                 (item, (*t).clone())
             })
@@ -322,6 +350,8 @@ impl Catalog {
                     symbol: "square.stack.3d.up",
                     target: Target::Project(p.id.clone()),
                     named: 0,
+                    brief: None,
+                    maybe: false,
                 }
             })
             .collect();
@@ -329,9 +359,13 @@ impl Catalog {
             .iter()
             .find(|p| p.page == Page::Settings(None))
             .and_then(|p| p.shortcut.clone());
+        // A runner's screen is found by typing, not listed under Go to.
         let mut page_items: Vec<(Item, bool)> = pages
             .into_iter()
-            .map(|p| (page_item(&p.page, p.title, p.shortcut), true))
+            .map(|p| {
+                let go_to = !matches!(p.page, Page::Screen(_));
+                (page_item(&p.page, p.title, p.shortcut), go_to)
+            })
             .collect();
         // Settings' sections too, under App only: "Settings › Keyboard".
         for (name, title) in settings_tabs {
@@ -364,6 +398,7 @@ impl Catalog {
                 out.push(Group {
                     title: "Recent",
                     items: recent_items,
+                    note: None,
                 });
             }
             out.push(Group {
@@ -374,6 +409,7 @@ impl Catalog {
                     .filter(|(_, go_to)| *go_to)
                     .map(|(i, _)| i.clone())
                     .collect(),
+                note: None,
             });
             return out;
         }
@@ -441,6 +477,7 @@ impl Catalog {
                     ..i
                 })
                 .collect(),
+            note: None,
         })
         .collect()
     }
@@ -471,11 +508,16 @@ fn page_item(page: &Page, title: String, shortcut: Option<String>) -> Item {
         key: page_key(page),
         kind: Kind::App,
         title,
-        detail: shortcut.unwrap_or_default(),
+        detail: shortcut.unwrap_or_else(|| match page {
+            Page::Screen(_) => "opens in your browser".to_owned(),
+            _ => String::new(),
+        }),
         badge: None,
         symbol: page.symbol(),
         target: Target::Page(page.clone()),
         named: 0,
+        brief: None,
+        maybe: false,
     }
 }
 
@@ -526,11 +568,23 @@ fn recent_look(mut item: Item) -> Item {
 }
 
 const RECENT_MARK: &str = "recent|";
+/// Before the key of a thread the librarian found (ask_box.rs): the same
+/// thread can be under Threads as well.
+pub(crate) const FOUND_MARK: &str = "found|";
 
 impl Item {
-    /// The key Recent keeps: the same for an entry under Recent and elsewhere.
+    /// The key Recent keeps: the same for an entry under Recent, one the
+    /// librarian found, and elsewhere.
     pub fn kept_key(&self) -> &str {
-        self.key.strip_prefix(RECENT_MARK).unwrap_or(&self.key)
+        self.key
+            .strip_prefix(RECENT_MARK)
+            .or_else(|| self.key.strip_prefix(FOUND_MARK))
+            .unwrap_or(&self.key)
+    }
+
+    /// One of the threads the librarian found for a description.
+    pub fn found(&self) -> bool {
+        self.key.starts_with(FOUND_MARK)
     }
 }
 
@@ -820,6 +874,28 @@ mod tests {
             titles(&c.groups("phone", &[])[0]),
             ["Settings › Phone & browser"]
         );
+    }
+
+    #[test]
+    fn a_runners_screen_is_found_by_typing_and_not_listed_under_go_to() {
+        let mut with_screen = pages();
+        with_screen.push(PageEntry {
+            page: Page::Screen("r-bruce".into()),
+            title: "bruce's screen".into(),
+            shortcut: None,
+        });
+        let c = Catalog::new([], &[], with_screen, &tabs(), &Utc::now());
+        let go_to = c.groups("", &[]);
+        assert!(!titles(go_to.last().unwrap()).contains(&"bruce's screen"));
+        let groups = c.groups("screen", &[]);
+        assert_eq!(groups[0].title, "App");
+        assert_eq!(groups[0].items[0].title, "bruce's screen");
+        assert_eq!(groups[0].items[0].detail, "opens in your browser");
+        assert_eq!(
+            groups[0].items[0].target,
+            Target::Page(Page::Screen("r-bruce".into()))
+        );
+        assert_eq!(titles(&c.groups("bruce", &[])[0]), ["bruce's screen"]);
     }
 
     #[test]

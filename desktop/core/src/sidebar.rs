@@ -172,6 +172,33 @@ impl RowAction {
         !(self == RowAction::Delete && t.is_remote())
     }
 
+    /// `enabled`, knowing whether the thread is on a virtual runner
+    /// (`RemoteRunner.box`): an archived one of those can be deleted from
+    /// here, as there's no Mac to delete it on. The backend deletes its
+    /// save, any kept machine and its rows (convex/boxes.ts deleteThread).
+    pub fn enabled_on(self, t: &ThreadSummary, on_box: bool) -> bool {
+        self.enabled(t) || (self == RowAction::Delete && on_box)
+    }
+
+    /// `tip`, knowing whether the thread is on a virtual runner
+    /// (`RemoteRunner.box`).
+    pub fn tip_on(self, t: &ThreadSummary, on_box: bool) -> &'static str {
+        if self == RowAction::Delete && on_box {
+            return "Delete chat…";
+        }
+        self.tip(t)
+    }
+
+    /// What the dialog says Delete does: a virtual runner's thread has no
+    /// trash to go to.
+    pub fn delete_warning(on_box: bool) -> &'static str {
+        if on_box {
+            "This removes the chat, its saved copy and its cloud machine. It can't be undone."
+        } else {
+            "This removes the chat from Threadbear and moves it to the runner's trash. It can't be undone in the app."
+        }
+    }
+
     /// Its SF Symbol, which `gpui/src/icons.rs` maps to the bundled icon.
     pub fn symbol(self, t: &ThreadSummary) -> &'static str {
         match self {
@@ -646,9 +673,13 @@ pub fn wake_row<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Option<(
     Some((topic, format!("{tip}. {who} said \"{}\".", wake.said)))
 }
 
+/// A thread hibernating until its GitHub workflow runs finish, on its row.
+pub const RUNS_WAIT_ROW: &str = "Until its GitHub workflows finish";
+
 /// What a thread waiting on its own work is waiting for, and the tooltip
 /// (`ThreadSummary::waiting_on_work`): threads it waits to hear from, as a
-/// Hibernating row says them, or Mike's app restarting onto what it landed.
+/// Hibernating row says them, GitHub workflows finishing, or Mike's app
+/// restarting onto what it landed.
 pub fn work_wait_row<Tz: TimeZone>(
     t: &ThreadSummary,
     now: &DateTime<Tz>,
@@ -659,6 +690,13 @@ pub fn work_wait_row<Tz: TimeZone>(
         .any(|w| w.get("done").and_then(serde_json::Value::as_bool) != Some(true))
     {
         return wake_row(t, now);
+    }
+    if t.awaiting_runs == Some(true) {
+        let mut tip = "Back when the GitHub workflow runs it waits on finish".to_string();
+        if let Some(time) = wake_time(t) {
+            tip += &format!(", or {} at the latest", until_words(time, now));
+        }
+        return Some((RUNS_WAIT_ROW.to_string(), format!("{tip}.")));
     }
     if t.awaiting_app_restart == Some(true) {
         return Some(("Waiting for the app update".to_string(), "Carries on once Threadbear restarts onto what this thread landed, which it does by itself when you leave it idle.".to_string()));
@@ -968,6 +1006,9 @@ impl SnoozePreset {
 
 /// `Snooze.untilRestartTitle`, shown only while a runner restart is waiting.
 pub const SNOOZE_UNTIL_RESTART: &str = "Until the runner restarts";
+/// The tip on a Hibernate preset's trailing button: that time, or the Inbox
+/// emptying if that comes first (docs/protocol/hibernation.md, "Or if inbox empties").
+pub const OR_EMPTY_INBOX_TIP: &str = "Or if inbox empties";
 pub const SNOOZE_PICK_TITLE: &str = "Pick a time…";
 
 /// The snooze menu: 1 hour, this evening 6 pm, tomorrow 9 am, next Monday
@@ -1349,23 +1390,83 @@ pub fn preview_plain(text: &str) -> String {
 }
 
 /// Which archived threads the Archived section draws: the most recent few,
-/// every match while searching, and the open thread always (`ArchiveRows`).
+/// and every match while searching (`ArchiveRows`). An open archived thread
+/// past the current page no longer expands every row above it, or opening an
+/// older archived thread dumps hundreds of rows into the sidebar and hides
+/// "Show 50 more" off the bottom.
 pub const ARCHIVE_FIRST: usize = 20;
 pub const ARCHIVE_STEP: usize = 50;
 
 /// How many rows to draw and how many are left out.
-pub fn archive_rows(
-    count: usize,
-    limit: usize,
-    searching: bool,
-    selected_index: Option<usize>,
-) -> (usize, usize) {
+pub fn archive_rows(count: usize, limit: usize, searching: bool) -> (usize, usize) {
     if searching {
         return (count, 0);
     }
-    let selected = selected_index.map_or(0, |i| i + 1);
-    let shown = count.min(limit.max(selected));
+    let shown = count.min(limit);
     (shown, count - shown)
+}
+
+/// One visible section heading in display order, measured from the list's top,
+/// for deciding which heading pins to the top of the sidebar as it scrolls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyHeading {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub folded: bool,
+    pub top: f32,
+    pub height: f32,
+}
+
+/// The open section currently pinned to the top of the sidebar, with `push_up`
+/// (`<= 0`) sliding it out of the way as the next section heading reaches it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickySection {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub push_up: f32,
+}
+
+/// A heading's top padding sits above its icon and title (`pt(18.)` on ~40 pt):
+/// the sticky bar takes over right as the heading text reaches the top edge,
+/// and the next heading pushes it out along the same line.
+const HEADING_VISUAL_TOP: f32 = 0.35;
+
+/// Picks the open section whose heading has scrolled past the top of the
+/// sidebar list, or `None` when at the top or under a folded heading.
+pub fn sticky_section(
+    headings: &[StickyHeading],
+    scroll_y: f32,
+    bar_height: f32,
+) -> Option<StickySection> {
+    if scroll_y <= 0. || bar_height <= 0. {
+        return None;
+    }
+    let visual_top = |h: &StickyHeading| h.top + h.height * HEADING_VISUAL_TOP;
+    let active_idx = headings
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, h)| h.height > 0. && scroll_y > visual_top(h))
+        .map(|(i, _)| i)?;
+    let active = headings[active_idx];
+    if active.folded {
+        return None;
+    }
+    let next_top = headings[active_idx + 1..]
+        .iter()
+        .find(|h| h.height > 0.)
+        .map(visual_top);
+    let push_up = next_top
+        .map(|nt| ((nt - scroll_y) - bar_height).min(0.))
+        .unwrap_or(0.);
+    if push_up <= -bar_height {
+        return None;
+    }
+    Some(StickySection {
+        key: active.key,
+        title: active.title,
+        push_up,
+    })
 }
 
 /// What a thread on a virtual runner's row says at its right, from its box
@@ -1729,6 +1830,26 @@ mod tests {
             (out.text.as_str(), out.kind),
             ("Waiting for the app update", TrailingKind::Background)
         );
+        let for_runs = thread(
+            json!({ "needs": "nothing", "snoozedUntil": "2026-11-10T09:00:00Z", "awaitingRuns": true }),
+        );
+        let out = trailing(
+            &for_runs,
+            &RowLook::of(&for_runs, Some("running")),
+            RowMode::Inbox,
+            &now,
+            None,
+        );
+        assert_eq!(
+            (out.text.as_str(), out.kind),
+            (
+                "Until its GitHub workflows finish",
+                TrailingKind::Background
+            )
+        );
+        assert!(out.tip.as_deref().is_some_and(
+            |t| t.starts_with("Back when the GitHub workflow runs it waits on finish, or ")
+        ));
         let landing = thread(
             json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00.000Z", "wakeWhen": { "said": "when the landing finishes", "topic": "the landing has finished", "agent": true }, "looseEnds": { "seq": 4, "ends": [{ "kind": "unlanded", "text": "1 commit on thread/x isn't on main" }] } }),
         );
@@ -1879,11 +2000,78 @@ mod tests {
 
     #[test]
     fn archive_paging() {
-        assert_eq!(archive_rows(30, 20, false, None), (20, 10));
-        assert_eq!(archive_rows(30, 20, true, None), (30, 0));
-        // The open thread is always in, even if it's past the limit.
-        assert_eq!(archive_rows(30, 20, false, Some(25)), (26, 4));
-        assert_eq!(archive_rows(10, 20, false, None), (10, 0));
+        assert_eq!(archive_rows(30, 20, false), (20, 10));
+        assert_eq!(archive_rows(30, 20, true), (30, 0));
+        assert_eq!(archive_rows(30, 70, false), (30, 0));
+        assert_eq!(archive_rows(10, 20, false), (10, 0));
+    }
+
+    #[test]
+    fn sticky_section_tracks_scroll_and_push_up() {
+        let headings = [
+            StickyHeading {
+                key: "inbox",
+                title: "Inbox",
+                folded: false,
+                top: 0.,
+                height: 40.,
+            },
+            StickyHeading {
+                key: "hibernating",
+                title: "Hibernating",
+                folded: true,
+                top: 280.,
+                height: 40.,
+            },
+            StickyHeading {
+                key: "archived",
+                title: "Archived",
+                folded: false,
+                top: 320.,
+                height: 40.,
+            },
+        ];
+        // At rest or still inside the first heading's top padding: nothing pinned.
+        assert_eq!(sticky_section(&headings, 0., 32.), None);
+        assert_eq!(sticky_section(&headings, 14., 32.), None);
+        // Scrolled into Inbox: Inbox pins at the top with no push-up.
+        assert_eq!(
+            sticky_section(&headings, 100., 32.),
+            Some(StickySection {
+                key: "inbox",
+                title: "Inbox",
+                push_up: 0.,
+            })
+        );
+        // Approaching Hibernating (visual top 280 + 14 = 294): Inbox slides up cleanly.
+        assert_eq!(
+            sticky_section(&headings, 274., 32.),
+            Some(StickySection {
+                key: "inbox",
+                title: "Inbox",
+                push_up: -12.,
+            })
+        );
+        // Past Hibernating (which is folded) and before Archived: nothing pinned.
+        assert_eq!(sticky_section(&headings, 300., 32.), None);
+        // Scrolled past Archived's visual top (320 + 14 = 334): Archived pins at 0.
+        assert_eq!(
+            sticky_section(&headings, 400., 32.),
+            Some(StickySection {
+                key: "archived",
+                title: "Archived",
+                push_up: 0.,
+            })
+        );
+        // Unmeasured headings (height 0) are safely skipped.
+        let unmeasured = [StickyHeading {
+            key: "archived",
+            title: "Archived",
+            folded: false,
+            top: 0.,
+            height: 0.,
+        }];
+        assert_eq!(sticky_section(&unmeasured, 200., 32.), None);
     }
 
     #[test]
@@ -1918,6 +2106,18 @@ mod tests {
             "Delete it on the Mac it runs on"
         );
         assert_eq!(RowAction::Delete.tip(&plain), "Delete chat…");
+        // A virtual runner's thread has no Mac to delete it on: the backend
+        // deletes it, so its trash works. Nothing else changes for it.
+        assert!(RowAction::Delete.enabled_on(&elsewhere, true));
+        assert!(!RowAction::Delete.enabled_on(&elsewhere, false));
+        assert!(RowAction::Delete.enabled_on(&plain, false));
+        assert_eq!(RowAction::Delete.tip_on(&elsewhere, true), "Delete chat…");
+        assert_eq!(
+            RowAction::Delete.tip_on(&elsewhere, false),
+            "Delete it on the Mac it runs on"
+        );
+        assert!(RowAction::delete_warning(true).contains("cloud machine"));
+        assert!(RowAction::delete_warning(false).contains("trash"));
     }
 
     #[test]

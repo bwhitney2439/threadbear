@@ -29,15 +29,25 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.selected.as_deref() != Some(coordinator.thread_id.as_str()) || self.pane.is_none() {
+            // Opening the coordinator's backing thread during render is internal
+            // setup for the project page, not a navigation step: recording it
+            // would push a duplicate entry with `project: None` and trap Back
+            // inside the coordinated project.
+            let was = self.restoring_place;
+            self.restoring_place = true;
             self.open(coordinator.thread_id.clone(), window, cx);
             self.projects.open = Some(project.id.clone());
+            self.restoring_place = was;
+            let now = self.place();
+            self.history.settle_current(now);
         }
         // The tabs sit in the bar beside Pause and the arrows (`render_coordinator_bar`)
         // and drop to a row of their own here only when the panel's too narrow
         // for them beside the title (Mike, 26 Nov: the old header, title again,
         // status and tabs, took about 176px over the conversation).
-        let tabs =
-            (!self.coordinator_tabs_in_bar()).then(|| self.coordinator_tabs(coordinator, cx));
+        // When `projectTasks` is on, the Projects sidebar sub-tree replaces these tabs.
+        let tabs = (!self.project_tasks_on() && !self.coordinator_tabs_in_bar())
+            .then(|| self.coordinator_tabs(coordinator, cx));
         let body = match self.coordinators.tab {
             Tab::Conversation => self.pane.as_ref().map_or_else(
                 || {
@@ -49,6 +59,11 @@ impl Threadbear {
                 |pane| div().size_full().child(pane.clone()).into_any_element(),
             ),
             Tab::Activity => self.render_coordinator_activity(coordinator, cx),
+            // The board has moved into the project's tasks (runner
+            // coordinator-board-move.ts), so the tab shows those.
+            Tab::Tasks if self.project_tasks_on() => {
+                self.render_project_tasks_workspace(&project.id, window, cx)
+            }
             Tab::Tasks => self.render_coordinator_tasks(coordinator, window, cx),
             Tab::Threads => {
                 let threads = threadbear_core::projects::threads_in(
@@ -139,6 +154,9 @@ impl Threadbear {
     /// The bar's controls over a coordinator's home, before its arrows: the
     /// tabs as a segmented control (when they fit) and Pause or Resume.
     pub(crate) fn render_coordinator_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.projects.subview != crate::projects::ProjectSubView::Home {
+            return None;
+        }
         let project = self.open_project()?.clone();
         let coordinator = self.coordinator_for_project(&project.id)?.clone();
         let busy = self
@@ -147,8 +165,7 @@ impl Threadbear {
             .contains(&format!("pause:{}", project.id));
         let paused = coordinator.state == State::Paused;
         let pause = coordinator.clone();
-        let tabs = self
-            .coordinator_tabs_in_bar()
+        let tabs = (!self.project_tasks_on() && self.coordinator_tabs_in_bar())
             .then(|| self.coordinator_segments(&coordinator, cx));
         Some(
             h_flex()
@@ -191,6 +208,7 @@ impl Threadbear {
             .rounded(px(7.))
             .bg(style::primary_opacity(cx, 0.075))
             .role(Role::TabList);
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let mut label = h_flex().gap(px(6.)).items_center().child(tab.title());
@@ -200,6 +218,13 @@ impl Threadbear {
                         .text_size(px(11.))
                         .text_color(style::needs_you_text(cx))
                         .child(count.to_string()),
+                );
+            } else if tab == Tab::Tasks && tasks_count > 0 {
+                label = label.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(style::secondary_text(cx))
+                        .child(tasks_count.to_string()),
                 );
             }
             segments = segments.child(
@@ -233,6 +258,22 @@ impl Threadbear {
 
     /// The number beside Conversation: open loops to act on, else the
     /// decisions on its card.
+    /// The count on the Tasks tab: the project's open tasks once its board
+    /// has moved into them, else the board's.
+    fn coordinator_tasks_count(&self, coordinator: &Coordinator) -> usize {
+        if self.project_tasks_on() {
+            return self
+                .tasks_for(&coordinator.project_id)
+                .iter()
+                .filter(|t| !t.state.closed())
+                .count();
+        }
+        coordinator
+            .task_board
+            .as_deref()
+            .map_or(0, |board| board.open_count())
+    }
+
     fn conversation_count(&self, coordinator: &Coordinator) -> usize {
         if coordinator.task_board.is_some() {
             return self
@@ -261,6 +302,7 @@ impl Threadbear {
             .gap(px(23.))
             .border_b_1()
             .border_color(cx.theme().border);
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let ink = if active {
@@ -279,6 +321,13 @@ impl Threadbear {
                             .child(count.to_string()),
                     );
                 }
+            } else if tab == Tab::Tasks && tasks_count > 0 {
+                label = label.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(style::secondary_text(cx))
+                        .child(tasks_count.to_string()),
+                );
             }
             tabs = tabs.child(
                 crate::highlights::tipped(
@@ -396,30 +445,14 @@ impl Threadbear {
         let memory_open = self.agent_memory_open(&project.id);
         let memory = self.render_agent_memory(project, memory_open, window, cx);
         if coordinator.task_board.is_some() {
-            let work = self.render_task_highlights(coordinator, cx);
-            let content = if memory_open {
-                div()
-                    .id("coordinator-tasks-next-to-memory")
-                    .flex_none()
-                    .max_h(relative(0.28))
-                    .overflow_y_scroll()
-                    .child(work)
-            } else {
-                div()
-                    .id("coordinator-highlights-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.coordinators.document_scroll)
-                    .child(work)
-                    .child(self.render_project_brief(project, window, cx))
-            };
-            return v_flex()
-                .id("coordinator-living-document")
-                .size_full()
-                .child(content)
-                .child(memory)
-                .into_any_element();
+            return self.render_editorial_brief(
+                project,
+                coordinator,
+                memory_open,
+                memory,
+                window,
+                cx,
+            );
         }
         let work = self.render_open_loops(project, coordinator, memory_open, window, cx);
         let mut pane = v_flex()
@@ -438,6 +471,202 @@ impl Threadbear {
             );
         }
         pane.child(memory).into_any_element()
+    }
+
+    fn render_editorial_brief(
+        &mut self,
+        project: &Project,
+        coordinator: &Coordinator,
+        memory_open: bool,
+        memory: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let header = h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(38.))
+            .px(px(16.))
+            .gap(px(7.))
+            .items_center()
+            .border_b_1()
+            .border_color(style::hairline(cx))
+            .child(
+                icons::symbol("doc.plaintext")
+                    .with_size(px(13.))
+                    .text_color(style::secondary_text(cx)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().foreground)
+                    .child("Project brief"),
+            );
+
+        if memory_open {
+            return v_flex()
+                .id("coordinator-living-document")
+                .size_full()
+                .child(header)
+                .child(memory)
+                .into_any_element();
+        }
+
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(16.))
+            .px(px(16.))
+            .py(px(16.))
+            .child(self.render_text_section(project, TextField::State, window, cx))
+            .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
+            .child(self.render_task_highlights(coordinator, cx));
+
+        if !project.links.is_empty() {
+            let text = project
+                .links
+                .iter()
+                .map(|l| format!("[{}]({})", l.title, l.url))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            body = body
+                .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(style::secondary_text(cx))
+                                .child("Links"),
+                        )
+                        .child(crate::open_gate::reading_markdown_view(
+                            SharedString::from(format!("coordinator-links-{}", project.id)),
+                            text,
+                            crate::open_gate::Origin::ThisMac,
+                            project.folders.first().map_or("", String::as_str),
+                        )),
+                );
+        }
+
+        let goals = self.render_brief_goals(project, window, cx);
+        v_flex()
+            .id("coordinator-living-document")
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .id("coordinator-highlights-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.coordinators.document_scroll)
+                    .child(body),
+            )
+            .child(v_flex().flex_none().w_full().child(goals).child(memory))
+            .into_any_element()
+    }
+
+    fn render_brief_goals(
+        &mut self,
+        project: &Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.goals_open(&project.id);
+        let editing_goals = self
+            .projects
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.project == project.id && e.field == TextField::Goals);
+        let project_id = project.id.clone();
+        let preview = project
+            .goals
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("Add project goals")
+            .to_owned();
+
+        let toggle = crate::highlights::tipped(
+            h_flex()
+                .id("coordinator-brief-goals-toggle")
+                .role(Role::Button)
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(style::hairline(cx))
+                .bg(style::primary_opacity(cx, 0.02))
+                .when(!editing_goals, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(style::hover_fill(cx)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_goals(&project_id, cx)
+                        }))
+                }),
+            if open {
+                "Hide project goals"
+            } else {
+                "Show project goals"
+            },
+        )
+        .child(
+            icons::symbol("scope")
+                .with_size(px(13.))
+                .text_color(style::secondary_text(cx)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child("Goals"),
+        )
+        .when(!open, |row| {
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(style::faint_text(cx))
+                    .child(format!("· {preview}")),
+            )
+        })
+        .when(open, |row| row.child(div().flex_1()))
+        .child(
+            icons::symbol(if open {
+                "chevron.down"
+            } else {
+                "chevron.right"
+            })
+            .with_size(px(12.))
+            .text_color(style::faint_text(cx)),
+        );
+
+        if !open {
+            return toggle.into_any_element();
+        }
+        v_flex()
+            .flex_none()
+            .w_full()
+            .child(toggle)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .pb(px(14.))
+                    .bg(style::primary_opacity(cx, 0.02))
+                    .child(self.render_text_section(project, TextField::Goals, window, cx)),
+            )
+            .into_any_element()
     }
 
     fn render_open_loops(

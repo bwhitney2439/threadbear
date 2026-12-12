@@ -11,6 +11,7 @@
 // spec presses what a person would press.
 use crate::app::Threadbear;
 use crate::{call, RT};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -251,32 +252,6 @@ async fn run(
     if cmd["cmd"] == "convex" {
         return crate::web_panels::convex_command(app, cmd, cx).await;
     }
-    // `text` typed as a person's keys are, through AppKit, to whoever has the
-    // window's keyboard (`keyboard` in the dump): a page's view takes them
-    // from GPUI's. Out here, not in an update, as AppKit hands them straight
-    // to GPUI, which updates the window itself.
-    if cmd["cmd"] == "native-keys" {
-        // A frame first, as a person's keys come after the screen has caught
-        // up with their last one: a scripted window behind others draws only
-        // when asked, and it's a frame that places the pages.
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .map_err(|e| e.to_string())?;
-        return crate::web_panels::send_keys(window, text(cmd, "text"), cx).map(|()| json!("ok"));
-    }
-    // A click at (`x`, `y`) in the window as AppKit hands a person's one on,
-    // so a page's view under it gets it as it would a real click: DevTools'
-    // clicks (`webPanel` `click`) skip AppKit's hit-testing and first-click
-    // rules, where the missed clicks in a panel were (16 Nov).
-    if cmd["cmd"] == "native-click" {
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .map_err(|e| e.to_string())?;
-        let (x, y) = (
-            cmd["x"].as_f64().ok_or("native-click needs x")?,
-            cmd["y"].as_f64().ok_or("native-click needs y")?,
-        );
-        return crate::web_panels::send_click(window, x as f32, y as f32, cx)
-            .map(|said| json!(said));
-    }
     // The activity log (activity.rs), as the Swift app's `activity`: a press
     // or a key, then what today's file has, a moment later.
     if cmd["cmd"] == "activity" {
@@ -302,10 +277,6 @@ async fn run(
     if cmd["cmd"] == "file-drag" {
         return crate::file_drag::file_drag_command(&weak, window, cmd, cx).await;
     }
-    // A design review's window (review_window.rs), as the Swift command.
-    if cmd["cmd"] == "review" {
-        return crate::review_window::automation(&weak, window, cmd, cx).await;
-    }
     // Send's right-click menu (composer_send.rs), read the same way.
     // The slash palette's right-click menu (slash_resize.rs), the same way.
     if cmd["cmd"] == "palette-menu" {
@@ -328,11 +299,8 @@ async fn run(
     };
     let main = window;
     // `"settings": true`: in the Settings window, as the Swift app's `click`
-    // and `shot --settings` reach it; `"review": id`, in that review's.
-    let window = if let Some(id) = cmd["review"].as_str() {
-        cx.update(|cx| crate::review_window::window_for(id, cx))
-            .ok_or("that review isn't open")?
-    } else if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
+    // and `shot --settings` reach it.
+    let window = if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
         // `"den": true`: in the About window (a `screenshot` of it).
         cx.update(crate::about_window::handle)
             .ok_or("the About window isn't open")?
@@ -352,6 +320,41 @@ async fn run(
     } else {
         window
     };
+    // `text` typed as a person's keys are, through AppKit, to whoever has the
+    // window's keyboard (`keyboard` in the dump): a page's view takes them
+    // from GPUI's. Out here, not in an update, as AppKit hands them straight
+    // to GPUI, which updates the window itself.
+    if cmd["cmd"] == "native-shortcut" {
+        let code = cmd["code"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or("native-shortcut needs a key code")?;
+        let modifiers = cmd["modifiers"].as_u64().unwrap_or(0) as u32;
+        return crate::web_panels::send_shortcut(window, code, text(cmd, "text"), modifiers, cx)
+            .map(|()| json!("ok"));
+    }
+    if cmd["cmd"] == "native-keys" {
+        // A frame first, as a person's keys come after the screen has caught
+        // up with their last one: a scripted window behind others draws only
+        // when asked, and it's a frame that places the pages.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .map_err(|e| e.to_string())?;
+        return crate::web_panels::send_keys(window, text(cmd, "text"), cx).map(|()| json!("ok"));
+    }
+    // A click at (`x`, `y`) in the window as AppKit hands a person's one on,
+    // so a page's view under it gets it as it would a real click: DevTools'
+    // clicks (`webPanel` `click`) skip AppKit's hit-testing and first-click
+    // rules, where the missed clicks in a panel were (16 Nov).
+    if cmd["cmd"] == "native-click" {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .map_err(|e| e.to_string())?;
+        let (x, y) = (
+            cmd["x"].as_f64().ok_or("native-click needs x")?,
+            cmd["y"].as_f64().ok_or("native-click needs y")?,
+        );
+        return crate::web_panels::send_click(window, x as f32, y as f32, cx)
+            .map(|said| json!(said));
+    }
     if cmd["cmd"] == "screenshot" {
         let path = std::path::PathBuf::from(text(cmd, "path"));
         // A covered window draws only when asked, so a move started by the
@@ -463,7 +466,9 @@ async fn run(
                 crate::thread::scripted_input(|| {
                     let x = cmd["toX"].as_f64().or(cmd["x"].as_f64()).unwrap_or(0.);
                     let y = cmd["toY"].as_f64().or(cmd["y"].as_f64()).unwrap_or(0.);
-                    window.pointer_up(point(px(x as f32), px(y as f32)), MouseButton::Left, cx);
+                    let button =
+                        crate::automation_compat::point_button(cmd).unwrap_or(MouseButton::Left);
+                    window.pointer_up(point(px(x as f32), px(y as f32)), button, cx);
                     window.render_frame(cx);
                 })
             })
@@ -620,10 +625,17 @@ fn step(
                 }
                 menus.push(items);
             }
+            menus.extend(crate::popup_host::open_menu_items(cx));
             Ok(json!(format!(
                 "ok {}",
                 serde_json::to_string(&menus).unwrap_or_default()
             )))
+        }
+        // Each dialog up in this window, by what's in it (`dialogs_up`), for
+        // one opened from a menu rather than by a click that reports it.
+        "dialogs" => {
+            window.render_frame(cx);
+            Ok(json!(dialogs_up(window)))
         }
         "status" => Ok(json!("ok")),
         // Finish setting up (setup_panel.rs), as the Swift command.
@@ -634,6 +646,10 @@ fn step(
         "den" => {
             if let Some(lines) = crate::about_window::dump(cx) {
                 return Ok(json!(format!("ok {}", lines.join(" | "))));
+            }
+            // `"peek": true` only checks whether About is open without opening it.
+            if cmd["peek"].as_bool() == Some(true) {
+                return Ok(json!("ok closed"));
             }
             app.update(cx, |t, cx| t.run_menu_item("About Threadbear", window, cx))?;
             Ok(json!("ok opening"))
@@ -691,9 +707,8 @@ fn step(
         // The sidebar's commands (sidebar.rs). Guarded ones only take the forms
         // that name a section, a row or a tip; the others fall through below.
         "hover" | "sort" | "archive-more" | "should-have-shown" | "star" | "unstar"
-        | "unarchive" | "realMenu" | "menu-popover" | "group" => {
-            crate::sidebar::automation(app, cmd, window, cx)
-        }
+        | "unarchive" | "realMenu" | "menu-popover" | "group" | "inbox-group"
+        | "sidebar-scroll" => crate::sidebar::automation(app, cmd, window, cx),
         "new" | "options" => crate::new_thread::automation(app, cmd, window, cx),
         // A threadbear:// link handed over as macOS hands one (deep_links.rs).
         "open-url" => crate::deep_links::automation(app, cmd, window.window_handle(), cx),
@@ -771,7 +786,7 @@ fn step(
         }
         // Projects (projects.rs): a project's page, its parent and the
         // Projects page's search.
-        "project" | "projectParent" => crate::projects::automation(app, cmd, window, cx),
+        "project" => crate::projects::automation(app, cmd, window, cx),
         "search" if cmd["projects"].as_bool() == Some(true) => {
             crate::projects::automation(app, cmd, window, cx)
         }
@@ -903,6 +918,40 @@ fn step(
         | "open-archived" | "error" | "mouse-button" | "copy-thread-id" | "menus" | "menu-item"
         | "app-menu" | "data-dir" | "share" | "signin" | "edit-message" | "message-words"
         | "refusal" | "appearance" | "resize" => shell_step(app, cmd, window, cx),
+        // Appearance's Custom accent and Custom background from scripts.
+        "accent-hex" => {
+            if let Some(colour) = threadbear_core::accent::parse_hex(text(cmd, "hex")) {
+                app.update(cx, |t, cx| t.set_custom_accent(colour, window, cx));
+            }
+            Ok(json!("ok"))
+        }
+        "background-hex" => {
+            let dark = cmd["dark"]
+                .as_bool()
+                .unwrap_or_else(|| cx.theme().is_dark());
+            let raw = text(cmd, "hex").trim();
+            if raw.eq_ignore_ascii_case("system") {
+                app.update(cx, |t, cx| {
+                    t.set_background(dark, None, false, window, cx);
+                });
+            } else if let Some(colour) = threadbear_core::accent::parse_hex(raw) {
+                let settings_view = app
+                    .read(cx)
+                    .settings_window
+                    .as_ref()
+                    .map(|(_, v)| v.clone());
+                if let Some(view) = settings_view {
+                    view.update(cx, |this, cx| {
+                        this.apply_custom_background(dark, colour, window, cx);
+                    });
+                } else {
+                    app.update(cx, |t, cx| {
+                        t.set_background(dark, Some(colour), true, window, cx);
+                    });
+                }
+            }
+            Ok(json!("ok"))
+        }
         "search" => {
             let words = text(cmd, "text").to_string();
             let search = app.read(cx).search.clone();
@@ -963,7 +1012,11 @@ fn step(
             Ok(json!("ok"))
         }
         "escape" => {
-            window.press("escape", cx);
+            if crate::popup_host::is_open() {
+                crate::popup_host::close(cx);
+            } else {
+                window.press("escape", cx);
+            }
             Ok(json!("ok"))
         }
         // The Swift app's `paste-image` and `drop`: a file through the same
@@ -1086,6 +1139,18 @@ fn step(
             }
             if text(cmd, "menu") == "runner" {
                 return crate::new_thread::runner_menu_command(app, cmd, cx);
+            }
+            // The limit box's Continue now picker: its pool and logins, or
+            // a pick from them (composer_chips.rs, limit_menu_command).
+            if text(cmd, "menu") == "limit" {
+                let Some(composer) = app.read(cx).composer(cx) else {
+                    return Err("no thread open".into());
+                };
+                return crate::composer_chips::limit_menu_command(
+                    &composer,
+                    cmd["click"].as_str(),
+                    cx,
+                );
             }
             // The machine chip under an open thread's box: its menu's lines,
             // or a pick from it (sidebar.rs, machine_menu_rows).
@@ -1307,6 +1372,12 @@ fn step(
             Ok(json!("ok"))
         }
         "hangs" => crate::hang_watch::automation(),
+        // Each folder watch from now on takes `seconds` to start, as when
+        // the Mac's file events service is busy (file_watch.rs).
+        "slow-folder-watch" => {
+            crate::file_watch::slow_starts(cmd["seconds"].as_f64().unwrap_or(6.).clamp(0., 60.));
+            Ok(json!("ok"))
+        }
         // A panic on a thread of its own, so the app carries on, for what the
         // panic hook keeps (crash_reporting.rs); `crashes` says what it kept.
         "panic" => {
@@ -1343,23 +1414,7 @@ fn step(
             cx,
         )),
         "menu-key" => {
-            let mut key = String::new();
-            for m in cmd["modifiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                key.push_str(match m {
-                    // ⌘ on the Mac, Control elsewhere.
-                    "cmd" => "secondary-",
-                    "ctrl" => "ctrl-",
-                    "opt" => "alt-",
-                    "shift" => "shift-",
-                    _ => "",
-                });
-            }
-            key.push_str(text(cmd, "key"));
+            let key = menu_key_chord(cmd)?;
             window.press(&key, cx);
             Ok(json!("ok"))
         }
@@ -1404,20 +1459,37 @@ fn step(
                 MouseButton::Left
             };
             let count = cmd["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
+            // A menu floating over the window (filming's popup panel) takes
+            // the click where it covers the point, as it would a person's.
+            #[cfg(target_os = "macos")]
+            if button == MouseButton::Left && count == 1 {
+                if let Some(said) = crate::popup_host::click_at_main(window, at, cx) {
+                    return Ok(json!(said));
+                }
+            }
             let before = dialogs_up(window);
             click_at(window, at, button, count, cx);
             Ok(json!(clicked("click-at ok", &before, window, cx)))
         }
+        // The pointer moves to (x, y) with no click, as a person's would
+        // (hovers and tooltips follow it): for clips, so a click's tooltip
+        // goes when the pointer moves on.
+        "pointer-move" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            window.render_frame(cx);
+            window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+            window.refresh();
+            Ok(json!("pointer-move ok"))
+        }
         "expand" | "collapse" => {
             let open = text(cmd, "cmd") == "expand";
             let row = text(cmd, "row").to_string();
-            let file = (!cmd["file"].is_null()).then(|| cmd["file"].clone());
             let all = cmd["all"].as_bool().unwrap_or(false);
-            if file.is_some() || all {
+            if all {
                 app.update(cx, |t, cx| {
-                    t.update_pane(cx, |p, cx| {
-                        p.expand_detail(&row, file.as_ref(), all, open, cx)
-                    })
+                    t.update_pane(cx, |p, cx| p.expand_detail(&row, all, open, cx))
                 })??;
             } else {
                 app.update(cx, |t, cx| t.set_row_open(&row, open, cx))?;
@@ -1445,13 +1517,17 @@ fn step(
         }
         "link" => {
             let (row, url) = (text(cmd, "row").to_string(), text(cmd, "url").to_string());
+            // `command`: ⌘ held (Control elsewhere).
+            let command = cmd["command"].as_bool().unwrap_or(false);
             // The pane alone, not through the app's update: a file link asks
             // whether the side pane is its thread's, which reads the app,
             // and GPUI aborts on that read while the app's being updated (a
             // `~/` file link killed the dev app, 17 Nov). A real click
             // reaches the pane the same way.
             let pane = app.read(cx).pane.clone().ok_or("no thread open")?;
-            pane.update(cx, |p, cx| p.follow_link_command(&row, &url, window, cx))?;
+            pane.update(cx, |p, cx| {
+                p.follow_link_command(&row, &url, command, window, cx)
+            })?;
             Ok(json!("ok"))
         }
         "archive" => {
@@ -2018,9 +2094,11 @@ fn shell_step(
                     .read(cx)
                     .open_thread()
                     .and_then(|t| app.read(cx).refusal_target(t, cx));
-                if let Some((account, _)) = target {
+                if let Some(target) = target {
                     let thread = app.read(cx).selected.clone().unwrap_or_default();
-                    app.update(cx, |t, cx| t.continue_refusal(thread, account, cx));
+                    app.update(cx, |t, cx| {
+                        t.continue_refusal(thread, target.account_id, target.model_id, cx)
+                    });
                 }
             }
             Ok(json!(app.read(cx).refusal_status(cx)))
@@ -2172,6 +2250,66 @@ fn click_at(
             cx,
         );
         window.render_frame(cx);
+    }
+}
+
+/// `menu-key`'s chord in GPUI's words. The free models write the other
+/// names for a modifier too: on 3 Dec one sent "alt", which this dropped
+/// without a word, so ⌥⌘↓ went in as ⌘↓. An unknown one is now refused.
+fn menu_key_chord(cmd: &Value) -> Result<String, String> {
+    let mut key = String::new();
+    for m in cmd["modifiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        key.push_str(match m {
+            // ⌘ on the Mac, Control elsewhere.
+            "cmd" | "command" => "secondary-",
+            "ctrl" | "control" => "ctrl-",
+            "opt" | "option" | "alt" => "alt-",
+            "shift" => "shift-",
+            _ => {
+                return Err(format!(
+                    "unknown modifier {m:?}: use cmd, opt, ctrl or shift"
+                ))
+            }
+        });
+    }
+    // GPUI calls Return "enter"; the free models write "return".
+    key.push_str(match text(cmd, "key") {
+        "return" => "enter",
+        k => k,
+    });
+    Ok(key)
+}
+
+#[cfg(test)]
+mod menu_key_tests {
+    use super::menu_key_chord;
+    use serde_json::json;
+
+    #[test]
+    fn takes_every_name_for_a_modifier() {
+        let chord = |mods: &[&str], key: &str| {
+            menu_key_chord(&json!({ "cmd": "menu-key", "key": key, "modifiers": mods }))
+        };
+        assert_eq!(
+            chord(&["alt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["opt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["option", "command"], "up").unwrap(),
+            "alt-secondary-up"
+        );
+        assert_eq!(chord(&["control", "shift"], "a").unwrap(), "ctrl-shift-a");
+        assert_eq!(chord(&[], "return").unwrap(), "enter");
+        assert!(chord(&["hyper"], "a").unwrap_err().contains("hyper"));
     }
 }
 

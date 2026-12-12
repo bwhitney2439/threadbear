@@ -13,7 +13,7 @@ import { DEFAULT_BRING_IN_DAYS, parseBringIn } from './bring-in.ts';
 import { EXPERIMENTS, experimentOn, type Experiment } from './experiments.ts';
 
 // One experiment as Settings > General lists it, with its switch.
-export type ExperimentSetting = {
+type ExperimentSetting = {
   id: string;
   name: string;
   // The guide's paragraph (experiments/<id>.md, "What it does").
@@ -46,6 +46,14 @@ export type Settings = {
   // A thread suggesting work when a login's week is about to go unused
   // (spare-week.ts). runner.json `spareWeek`, on unless it's false.
   spareWeek: boolean;
+  // Quiet inbox for your own threads (runner/inbox-guess.ts): a strong model
+  // archives finished threads you didn't need to see. runner.json `quietInbox`,
+  // off unless true.
+  quietInbox: boolean;
+  // A pull request a thread opens is watched for it from then on, as if its
+  // auto-fix wand had been clicked (runner/pr-watch.ts). runner.json
+  // `prAutoFix`, on unless false.
+  prAutoFix: boolean;
   // Full sync (docs/convex-backend.md, "Full sync"): tool output goes to Convex too. What
   // runner.json says, which takes effect when the runner next starts.
   fullSync: boolean;
@@ -71,6 +79,8 @@ export type SettingsUpdate = {
   keepAwake?: boolean;
   bringIn?: BringInSetting;
   spareWeek?: boolean;
+  quietInbox?: boolean;
+  prAutoFix?: boolean;
   fullSync?: boolean;
   models?: { pool?: string | null; privateFolders?: string[]; providers?: Provider[] | null };
   // Experiment id to on or off, saved under runner.json `experiments`.
@@ -107,6 +117,8 @@ export class SettingsService {
       ...(process.platform === 'darwin' ? { keepAwake: this.cfg.keepAwake } : {}),
       bringIn: bringInSetting(this.cfg.home),
       spareWeek: spareWeekOn(this.cfg.home),
+      quietInbox: quietInboxOn(this.cfg.home),
+      prAutoFix: prAutoFixOn(this.cfg.home),
       fullSync: peekRunnerJson(this.cfg.home).sync?.full === true,
       models: {
         pool: this.cfg.models.pool,
@@ -180,6 +192,11 @@ export class SettingsService {
     if (u.bringIn !== undefined) json.releases = { ...json.releases, bringIn: u.bringIn };
     // Read at each check (spare-week.ts), so this takes effect at once.
     if (u.spareWeek !== undefined) json.spareWeek = u.spareWeek;
+    // Read at each turn end (runner/inbox-guess.ts), so this takes effect at once.
+    if (u.quietInbox !== undefined) json.quietInbox = u.quietInbox;
+    // Read as each PR is opened and at each look (runner/pr-watch.ts), so
+    // this takes effect at once.
+    if (u.prAutoFix !== undefined) json.prAutoFix = u.prAutoFix;
     // Saved only: the mirror reads it when the runner starts. The once-only
     // offer's notes (taken out 16 Nov 2026) go with any answer.
     if (u.fullSync !== undefined) {
@@ -259,6 +276,14 @@ export function settingsMethods(s: SettingsService): Record<string, (p: Record<s
       if (p.spareWeek !== undefined) {
         if (typeof p.spareWeek !== 'boolean') throw bad('spareWeek must be a boolean');
         u.spareWeek = p.spareWeek;
+      }
+      if (p.quietInbox !== undefined) {
+        if (typeof p.quietInbox !== 'boolean') throw bad('quietInbox must be a boolean');
+        u.quietInbox = p.quietInbox;
+      }
+      if (p.prAutoFix !== undefined) {
+        if (typeof p.prAutoFix !== 'boolean') throw bad('prAutoFix must be a boolean');
+        u.prAutoFix = p.prAutoFix;
       }
       if (p.fullSync !== undefined) {
         if (typeof p.fullSync !== 'boolean') throw bad('fullSync must be a boolean');
@@ -374,4 +399,12 @@ export function bringInSetting(home: string): BringInSetting {
 
 export function spareWeekOn(home: string): boolean {
   return peekRunnerJson(home).spareWeek !== false;
+}
+
+export function quietInboxOn(home: string): boolean {
+  return peekRunnerJson(home).quietInbox === true;
+}
+
+export function prAutoFixOn(home: string): boolean {
+  return peekRunnerJson(home).prAutoFix !== false;
 }

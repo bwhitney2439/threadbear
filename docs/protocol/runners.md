@@ -15,9 +15,9 @@ other, and the app never connects to another Mac.
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
   permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id for
-  the Coordinators section above Starred; ignored when malformed and archived
-  still wins. It remains on the relay summary when that thread opens.)
+  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
+  the thread to its project home; ignored when malformed. It remains on the
+  relay summary when that thread opens.)
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
@@ -37,15 +37,16 @@ other, and the app never connects to another Mac.
 - **Thread ids.** A thread id is 1 to 64 letters, digits, `-` and `_` (a
   runner makes UUIDs). The backend lets a runner key make a thread or a
   sidebar row only under an id of that shape (`isThreadId`), and the
-  runner's `remoteThreads.list` and `remoteThreads.updated`, both Mac apps'
-  sidebars and a move leave out any other, as the apps put ids into a
+  runner's `remoteThreads.list` and `remoteThreads.updated`, the desktop
+  app's sidebar and a move leave out any other, as the apps put ids into a
   shell line (Copy debug info) and a reply's thread chips. The main key's
   own ids aren't checked by the backend.
 - **Watching the others.** The runner subscribes to
   `sync:otherRunnersThreads` (every runner but itself, with its threads)
   and gives the result to clients as `remoteThreads.list` and
   `remoteThreads.updated`. It watches only while a Mac app is connected
-  (`hello`'s client `threadbear-mac`), and for two minutes after the last
+  (`hello`'s client `threadbear-desktop`, or an old Swift app's
+  `threadbear-mac`), and for two minutes after the last
   one goes, since every re-run reads all the other runners' rows; a
   `remoteThreads.list` starts the watch at once, and the answer follows as
   `remoteThreads.updated`. Until then the list is what was last heard.
@@ -92,8 +93,10 @@ type RemoteRunner = {
                        // leaves them out. From API 94: `service`, its
                        // virtual runner's id (`services` below), and
                        // `needsToken` and `waitingForRoom` (with `waiting`)
-                       // among the states. `token` says its
-                       // login (`login`, an email) has no cloud token
+                       // among the states. `login` (an email) names the
+                       // Claude login its cloud token is for (even when
+                       // healthy, so the Mac resolves that login's models).
+                       // `token` says that login has no cloud token
                        // ("none") or a refused one ("dead"): the thread
                        // shows the token card until one is set.
                        // A box's runner is never a machine to pick:
@@ -111,7 +114,9 @@ type VirtualRunner = { id: string, name: string, provider: string }
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt?, coordinatorProjectId?: string }
+  archivedAt?, coordinatorProjectId?: string,
+  starredAt?, startedBy?, asked?, keywords?, permissionMode?, waitState?, moving?,
+  modelInUse?, effort?, effortInUse? }
 ```
 
 - **The direct link** (13 Nov 2026, gone). Until then the app could
@@ -157,7 +162,8 @@ only way the app opens another runner's thread.
   open approval, question or secret on the row is placed at `8p+1`, `p`
   being its event's seq (`pendingApproval.seq`, API 44; from an older
   runner, with none, at `8m+3` after the newest row `m` held when it was
-  first seen), and its `approval.resolved` one after it once the row no
+  first seen, as is one whose seq isn't a whole number from 0 to 2^49 or
+  is a held row's own), and its `approval.resolved` one after it once the row no
   longer has it (with the decision if it was answered from this Mac). A
   `threads.subscribe` takes optional `relaySeen: [first, last][]`, sorted,
   disjoint inclusive ranges of the persisted relay seqs this subscriber
@@ -260,20 +266,30 @@ only way the app opens another runner's thread.
   the archive reads as Mike's, as before.
 - `threads.send` (text, `answers` and pictures, below;
   the answer has `queued: true` when that runner hasn't taken it in the 20
-  seconds),
+  seconds; one marked `notOwner`, as the RPC gate marks a thread's own
+  send, goes as a `send` command with `by: "agent"`, its `ceiling` and its
+  `outside` source and no `answers`, from backend API 134, and that runner
+  sends it on as not Mike's: never his latest message, at most that
+  ceiling, held back as its sender is. An older backend would drop the
+  mark, so the send is refused with "works once your Convex backend is
+  updated"; a runner from before 9 Dec 2026 ignores it and takes the words
+  as his, as before),
   `threads.interrupt`, `approvals.respond`, `secrets.answer` (sealed to the
   other runner's key from its row, as the phone seals it, so the value
   never reaches the backend in the clear), `threads.markSeen` (only when
   the row is unread), `threads.update` (`title`, `archived` with its `verdict`, `starred`,
-  `snoozedUntil`; or, from backend API 77 and on their own, `accountId`
-  and `model`, with `carryOn` beside `accountId`, which go as one `update`
-  command that runner applies through its own `threads.update`, with
-  `byAgent` when `by: "agent"` (an agent's change, which starts no turn), and
-  finishes with the login and model it applied as the command's `result`,
-  which the answer's `{ thread }` shows; only the main Mac's commands,
-  `from: "mac"`, can carry them; an older backend's runner says it works
-  once the backend is updated; a folder, pool, mode or effort change is
-  `-32000`, as no row carries effort), `threads.hibernateWhen` (an
+  `snoozedUntil`; or, on their own, `accountId` and `model` from backend
+  API 77 with `carryOn` beside `accountId`, and `effort` (an `EffortLevel`
+  or `null`) from backend API 112, which go as one `update` command that
+  runner applies through its own `threads.update`, with `byAgent` when
+  `by: "agent"` (an agent's change, which starts no turn), and finishes
+  with the login, model and effort it applied as the command's `result`,
+  which the answer's `{ thread }` and a `thread.updated` show; only the
+  main Mac's commands, `from: "mac"`, can carry them; an older backend's
+  runner says it works once the backend is updated; a folder, pool or mode
+  change is `-32000`; a watched thread's `effort`, `effortInUse` and
+  `modelInUse` come from its `threads` row, API 107+, and are carried on
+  `thread.updated`, `remoteThreads.list` and `remoteThreads.updated`), `threads.hibernateWhen` (an
   `update` with `snooze: { said }`; that runner puts the thread away at once
   and the command is done once its model has said when, so the answer is
   `{ thread }` from the row, without `until`, `topic` or `why`, or the
@@ -318,7 +334,19 @@ only way the app opens another runner's thread.
   know is refused, here, in the backend and by that runner, never dropped
   (Daybreak, 7 Nov 2026). It's answered with a summary of the new thread once
   that runner has made it, which this runner then answers for until the
-  sidebar list has it. `remoteThreads.logins { runnerId }` gives that runner's
+  sidebar list has it. One an agent's thread asked for (a thread's key, or
+  `create_thread` with `runner`) carries `by: "agent"` and `starter`, that
+  thread's id (API 136), and that runner records it as started by that
+  thread (`startedBy: { kind: "thread", label: "Agent", threadId }`,
+  `detached`), with its first message `notOwner`, so it isn't one the user
+  started. It's `detached` because that runner can't tell whether its result
+  reaches its starter, so it is never put away as a finished helper. The
+  brief's first line still names the thread, but only holds the message to
+  the new thread's mode: the user pasting such a line is still the user. A
+  backend from before API 136 would drop both and that runner take the
+  thread as the user's own, so this runner refuses an agent's create through
+  one; `by: "agent"` with no `starter` is refused by the backend and by that
+  runner. A runner from before API 136 ignores both until it updates. `remoteThreads.logins { runnerId }` gives that runner's
   logins for the pickers, from the backend's `accounts` rows (no pools;
   `defaults.cwd` is the folder of its newest thread). Since API 101 it also
   gives `usagePools?: Pool[]`, that runner's effective pools from its
@@ -327,7 +355,8 @@ Since backend API 101, sidebar rows carry `poolId` when the owning runner
 uses a pool for the thread. The desktop Usage pot follows that pool on the
 owning runner; absent on older rows, it follows `accountId`. Runners leave
 this field out when writing to a backend older than 101.
-The API 101 heartbeat also carries `usagePools?: { id, title, accountIds }[]`,
+The API 101 heartbeat also carries `usagePools?: { id, title, accountIds, backup?, folderKept? }[]`
+(`backup` since API 111; `folderKept` since API 130 for pools kept for specific folders),
 from the owning runner's effective pools, including its local defaults.
 `relay:remotePools` reads only that runner's snapshot for the owner key;
 absent before its first API 101 heartbeat. It does not infer membership from
@@ -382,10 +411,34 @@ another runner's accounts or shared pools.
   methods on the allow-list (`convex/relay.ts` `CALLS`, checked again by
   the runner) can be called, and none that answers with file contents or
   tool output.
+- **A runner's screen** (experiment runnerScreens, backend API 132). Two
+  `call`s, both the owner key's alone (`relay:queueCommand` adds
+  `from: "mac"`, which that runner checks again, and it refuses one queued
+  over 5 minutes ago):
+  - `screen.set` `{ on: boolean }` (nothing else is kept) answers
+    `{ screen: RunnerScreen }`, that runner's state once the switch is
+    saved (`starting` while it sets up). One queued before the newest it
+    has applied (by `createdAt`, kept in its `screen/state.json`) changes
+    nothing and answers how it is.
+  - `screen.token` `{ key }`, `key` this runner's public sealing key (a
+    raw X25519 key in base64, 44 characters, checked by shape and length;
+    nothing else is kept), answers `{ box, host, port }`: the screen's
+    password sealed to that key (`sealBytes`, info `threadbear screen v1
+    <that runner's id>`) in base64, and where the screen is. The password
+    is never in the clear in an answer, a log line or an error. Refused
+    unless that runner's screen is `on`. The main Mac uses the answer only
+    when its host and port are the ones that runner's heartbeat gave, and
+    that host is a peer on its own tailnet.
+  Each runner's heartbeat carries its screen's state (`sync:heartbeat`'s
+  `screen`, from API 132): the main Mac's `runners.list` reads it from the
+  backend's runners row.
+- `threads.delete` (backend API 119), for a virtual runner's thread only (its box is gone once
+  it's archived, so the backend deletes its save, any kept box and its
+  rows).
 - **Everything else** about another runner's thread (editing a message,
-  highlights, patches and panels, reviews, explain, hibernate-when, a
-  sub-agent, ticking an ask, changing its login or model) is `-32000`
-  saying to do it on that Mac.
+  highlights, patches and panels, reviews, explain, a sub-agent, ticking an
+  ask, changing its folder, pool or mode) is `-32000` saying to do it on
+  that Mac.
 
 ## Asking another runner
 
@@ -396,16 +449,20 @@ runner that's this one is the usual create.
 
 - **On the main Mac** (the owner key) it's started straight away, as the
   app's `threads.create` with a `runnerId` is (Other runners' threads
-  through the backend, "New threads there").
+  through the backend, "New threads there"). From a thread outside content
+  holds back (outside.md) the `create` command carries `outside`, its
+  source, and that runner starts the thread held back (backend API 135).
 - **On a runner key** (the cloud, Bruce) the runner may not queue work for
   another runner (Runner keys), so it asks. It files the whole request with
   `relay:fileRequest` (text, title, folder, model, effort, permission mode,
-  why; the backend keeps it in `runnerRequests` under the card's id, from
+  why, and `outside` when outside content holds the asking thread back, which
+  its runner says and the card doesn't show: the thread the main Mac starts
+  for it starts held back, there or on another runner; the backend keeps it in `runnerRequests` under the card's id, from
   a thread of its own whose id is only letters, digits, `-` and `_`, and
   nothing can change it after), then shows an `approval.requested` in the
   asking thread named `threadbear.start_thread`, with the request as its
   `input`, and waits up to an hour, like `ask_secret`. A message from Mike
-  in that thread declines it. Its thread row's card has no `options` and
+  in that thread declines an unanswered card. Its thread row's card has no `options` and
   says to answer it on the Mac: the phone can't start it.
 - **The main Mac's app** draws that card from the request as filed
   (`requests.get` on its own runner), never from the card's words: who's
@@ -438,7 +495,17 @@ runner that's this one is the usual create.
   when it was filed), so a request filed again under the same id with
   other words isn't started on the old card. The runner checks the
   fingerprint and that the asking thread's row still has that card open,
-  claims the request (`relay:decideRequest` to `claimed`, owner only,
+  asks the runner that holds the card to accept Start it while the card
+  is still open (`requests.confirmStart` through the relay). The runner
+  holding the card decides whether Start it or closing the card came first,
+  including during a handover. A synced copy can still show a closed card,
+  but it can't accept Start it. A card whose start was accepted can wait for
+  its result until the ordinary request timeout. If it closes before the
+  result arrives, the asking thread hears what is known about the start.
+  The backend gives its confirmation time to reach the claim before it
+  closes an unused request.
+  The main Mac then claims the request (`relay:decideRequest` to `claimed`,
+  owner only, from API 108 with the completed confirmation command,
   naming the row it read by its `docId`, so a retry or second click can't
   start a second, nor a click delayed past a refile claim the new row;
   from backend API 85 with a `claim` id of its own, so when the claim went
@@ -453,8 +520,9 @@ runner that's this one is the usual create.
   that line), marks it `allowed` with where it started, then answers the
   card with `allow` through the relay. A start turned down here before
   anything was made (a folder that isn't one) hands the claim back
-  (`pending`), as does a relay refusal before anything was queued for the
-  other runner (offline, sync off); any other failure keeps it, as the thread may still have
+  (`pending`) and puts the card back to waiting for an answer, as does a
+  relay refusal before anything was queued for the other runner (offline,
+  sync off). Any other failure keeps the claim, as the thread may still have
   been made (another runner answering late, a handover passing it on), and
   the card says so. A machine the runner list says is offline is said
   before anything is claimed.
@@ -462,7 +530,7 @@ runner that's this one is the usual create.
   card reads `relay:runnerRequest`: allowed with a result, the tool says
   where the thread started; denied, the user said no; still pending (an
   old phone's Allow, or anyone's), the answer is refused and the card
-  stays open. `deny` from anywhere declines it, and a message with it is
+  stays open. `deny` from anywhere declines an unanswered card. A message with it is
   given to the agent as why it wasn't started. A card that closes without
   starting (declined, expired, Mike wrote instead) closes its request
   (`relay:closeRequest`, its own), so it stops counting against the five

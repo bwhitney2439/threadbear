@@ -33,16 +33,16 @@ import { LAND_TIMES_FILE } from './land-queue.ts';
 import type { PatchInfo } from './protocol.ts';
 import { scrubText } from './redaction.ts';
 import { readState as readReleaseState } from './release.ts';
-import { LISTING_GIT_CONFIG, untrustedGitEnv } from './safe-git.ts';
+import { LISTING_GIT_CONFIG, LISTING_GIT_ENV, untrustedGitEnv } from './safe-git.ts';
 import { errorKind } from './sentry.ts';
 import { RELEASE_NAME, repoKey, signersPath, TAG_PREFIX, UPSTREAM_REFS, verifiedRelease, type SignedTag } from './upstream.ts';
 
-export const CHECKUPS_REPO = 'mikecann/threadbear';
+const CHECKUPS_REPO = 'mikecann/threadbear';
 // The pinned Discussion check-ups go to, as comments
 // (https://github.com/mikecann/threadbear/discussions/85). Undefined in a
 // fork that takes this out: --post then says there's nowhere to send it,
 // and the doc's step is skipped.
-export const CHECKUPS_DISCUSSION: number | undefined = 85;
+const CHECKUPS_DISCUSSION: number | undefined = 85;
 
 const MIKES_REPO = 'github.com/mikecann/threadbear';
 const DAY_MS = 86_400_000;
@@ -74,7 +74,7 @@ export type ErrorSummary = {
   spanSeconds?: number;
 };
 
-export type RunnerHealth = {
+type RunnerHealth = {
   rolledBack?: boolean;
   restartGuardTripped?: boolean;
   // Only set when free space is under 10 GiB (rounded to 0.1 GiB).
@@ -474,7 +474,7 @@ export function scrubForPosting(text: string, home = os.homedir(), user = os.use
 // review, 22 Nov).
 // Grafts and the commit-graph off too, and no fetching or hooks, as for the
 // release check itself (Gemini's review of Daybreak 180, 24 Nov 2026).
-const GIT_ENV = { ...untrustedGitEnv(), GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' };
+const GIT_ENV = { ...untrustedGitEnv(), GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', ...LISTING_GIT_ENV };
 const GIT_CONFIG = [...LISTING_GIT_CONFIG, '-c', 'core.commitGraph=false', '-c', 'advice.graftFileDeprecated=false'];
 
 function git(cwd: string, args: string[]): string | undefined {

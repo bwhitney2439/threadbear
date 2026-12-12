@@ -12,6 +12,15 @@ import { remoteCreateMode, remoteCreateModeOf } from '../../src/protocol.ts';
 
 const { commandArgs } = load('relay') as { commandArgs: (kind: string, a: unknown) => Record<string, unknown> };
 
+test('the backend preserves agent attribution for Stop, snooze and wake while old unmarked commands stay valid', () => {
+  assert.deepEqual(commandArgs('interrupt', { by: 'agent' }), { by: 'agent' });
+  assert.deepEqual(commandArgs('interrupt', {}), {});
+  for (const change of [{ snooze: { until: '2026-11-30T00:00:00Z' } }, { wake: true }]) {
+    assert.equal(commandArgs('update', { ...change, by: 'agent' }).by, 'agent');
+    assert.equal('by' in commandArgs('update', change), false);
+  }
+});
+
 test('the backend keeps every mode of a create, Plan first included, and refuses an unknown one', () => {
   for (const mode of ['full', 'ask', 'auto', 'plan'] as const) assert.equal(commandArgs('create', { text: 'go', permissionMode: mode }).permissionMode, mode);
   assert.deepEqual(commandArgs('create', { text: 'go', ...remoteCreateMode('plan') }), { text: 'go', permissionMode: 'ask', plan: true });
@@ -20,6 +29,12 @@ test('the backend keeps every mode of a create, Plan first included, and refuses
   // The flag only ever narrows Ask; it can't ride on another mode.
   assert.throws(() => commandArgs('create', { text: 'go', permissionMode: 'full', plan: true }), /plan: true goes with/);
   assert.throws(() => commandArgs('create', { text: 'go', permissionMode: 'ask', plan: 'yes' }), /plan: true goes with/);
+  // Who asked comes too (API 136): an agent's thread on the main Mac, by its id.
+  assert.deepEqual(commandArgs('create', { text: 'go', by: 'agent', starter: 'abc-123' }), { text: 'go', by: 'agent', starter: 'abc-123' });
+  // One that names nobody is refused: it would start as the user's own.
+  assert.throws(() => commandArgs('create', { text: 'go', by: 'agent', starter: 'a b' }), /names the thread that asked/);
+  assert.throws(() => commandArgs('create', { text: 'go', by: 'agent' }), /names the thread that asked/);
+  assert.deepEqual(commandArgs('create', { text: 'go', by: 'mike', starter: 'abc' }), { text: 'go' });
 });
 
 test('the wire form round-trips every mode, and a receiver refuses one it cannot read', () => {

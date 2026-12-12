@@ -29,10 +29,11 @@ Feature: Reading a thread
     When I open the thread "Make uploads resume after a crash"
     Then a turn ends with a line saying "2m 14s, $0.38"
 
-  @transcript.changes
-  Scenario: A turn that edited files says so
+  @transcript.workedfor @transcript.turnfooter
+  Scenario: A turn that edited files keeps its edits folded with no changes card
     When I open the thread "Make uploads resume after a crash"
-    Then the transcript has a card saying "Edited 2 files"
+    Then the transcript has no changes card
+    And a turn ends with a line saying "2m 14s, $0.38"
 
   @transcript.error
   Scenario: A failed turn says what went wrong
@@ -62,12 +63,6 @@ Feature: Reading a thread
     Then the step called "Edit 3 files" is open and taller than one line
     When I show every line of the step called "Edit 3 files"
     Then the step called "Edit 3 files" got taller
-
-  @transcript.changes
-  Scenario: A file in the changes card opens to its diff
-    When I open the thread "Make a poster for the meetup"
-    And I open the first file in the card saying "Edited 3 files"
-    Then the card saying "Edited 3 files" got taller
 
   @transcript.images
   Scenario: Pictures the agent made show in the transcript
@@ -116,6 +111,16 @@ Feature: Reading a thread
     When I open the thread "Make uploads resume after a crash"
     And I choose "Copy message" from the menu of the reply starting "Uploads now pick up"
     Then the clipboard holds "Uploads now pick up where they stopped"
+
+  # Mike, 6 Dec 2026: right-clicking a chart in a reply offered only Copy
+  # message. The press on the picture is what tells the menu which one.
+  @manual @transcript.rowmenu
+  Scenario: A picture in a reply can be copied from its right-click menu
+    When I open a thread whose reply shows a picture of this Mac's
+    And I right-click the picture
+    Then the menu starts with "Copy image"
+    And choosing it puts the picture on the clipboard as an image, not its path
+    And right-clicking the reply's words beside it has no "Copy image"
 
   # A block's play icon putting its command at the prompt is in terminal.feature.
   @manual @gpui-pending @terminal.putcommand
