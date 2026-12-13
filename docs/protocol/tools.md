@@ -29,9 +29,10 @@ agent doesn't ask about it itself: needs-you.md, "Rule asks"; one already in
 the rules isn't proposed again), neither for coordinators or their helpers
 (runner/src/experiments/memoryVault.md has who reaches live memory and who
 only `memory-offers/`).
-`list_accounts` shows each account's provider, note and room left, then
-the pools with their logins and room, and which pool a new thread starts
-on; `create_thread` and `move_thread` take Codex accounts, and
+`list_accounts` shows each account's provider, note and room left. Each
+percentage has its own reset time beside it when known. The tool then lists
+the pools, their logins and available room, and the default pool for new threads.
+`create_thread` and `move_thread` take Codex accounts, and
 `create_thread` and `update_thread` take a `pool` (an id or title;
 `update_thread`'s `null` or `"pin"` pins the thread to its login). They call the same runner methods as
 the requests above, so once a restart has begun `create_thread` and

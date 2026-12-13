@@ -644,24 +644,28 @@ export function spendLimited(u: AccountUsage | undefined): boolean {
   return !!u?.blocked && !!u.notice?.startsWith(SPEND_LIMIT_NOTICE);
 }
 
-// "5-hour 89% left, weekly 78% left, resets Thu 1 pm", for list_accounts
-// and tb. The reset is the tighter window's. A blocked login with no window
-// out (the provider refused before the reading caught up) still names the
-// tighter window's reset, except under a spend limit.
+// In list_accounts each percentage keeps its own reset, even on a tie.
+// A blocked login with no window out (the provider refused before the
+// reading caught up) names the tighter window's reset, except under a spend limit.
 export function usageLine(u: AccountUsage | undefined, now: number = Date.now()): string {
   if (!u) return 'usage unknown';
   const main = mainWindows(u);
   const shown = main.length ? main : u.windows;
-  const tight = [...shown].sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
   let line: string;
   if (u.blocked) {
+    const tight = [...shown].sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
     const at = shown.filter((w) => w.remainingPercent < 1 && w.resetsAt).sort((a, b) => Date.parse(b.resetsAt!) - Date.parse(a.resetsAt!))[0] ?? (spendLimited(u) ? undefined : tight);
     line = at?.resetsAt ? `limit reached, resets ${resetTime(at.resetsAt, now)}` : 'limit reached';
   } else if (!shown.length) {
     line = 'usage unknown';
   } else {
-    const parts = shown.map((w) => `${w.kind === 'five_hour' ? '5-hour' : w.kind === 'weekly' ? 'weekly' : w.title} ${Math.round(w.remainingPercent)}% left`);
-    line = parts.join(', ') + (tight.resetsAt ? `, resets ${resetTime(tight.resetsAt, now)}` : '');
+    line = shown.map((w) => {
+      const label = w.kind === 'five_hour' ? '5-hour' : w.kind === 'weekly' ? 'weekly' : w.title;
+      const room = `${label} ${Math.round(w.remainingPercent)}% left`;
+      if (!w.resetsAt) return room;
+      const reset = `resets ${resetTime(w.resetsAt, now)}`;
+      return shown.length === 1 ? `${room}, ${reset}` : `${room} (${reset})`;
+    }).join(', ');
   }
   if (u.stale) line += ` (as of ${resetTime(u.readAt, now)})`;
   return line;

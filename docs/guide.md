@@ -2116,6 +2116,8 @@ none of its logins are in doesn't show there. Two logins on one machine
 signed in to the same account (two config folders, say) are told apart
 there by which login you picked, and Settings > Pools shows the login's
 note or id beside the email; other machines still match them by email.
+When an agent checks your logins with `list_accounts`, it sees each limit's
+reset time beside its percentage when the time is known.
 `tb accounts` says when two logins share an email, and `tb accounts --json`
 gives every login with the room it has left (each limit's percent and reset,
 merged from all your machines' readings), for a script to check. A login signed in on several

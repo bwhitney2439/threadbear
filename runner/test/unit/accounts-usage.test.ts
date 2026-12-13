@@ -692,6 +692,20 @@ test('live readings that move less than a point are not a change', () => {
   assert.deepEqual(changes.at(-1), ['claude-7']);
 });
 
+test('usageLine keeps each reset with its quota when both are full or the 5-hour reset has passed', () => {
+  const s = setup({ now: new Date(2026, 11, 10, 0, 19).getTime() });
+  const store = s.make();
+  const login = s.acct('codex-1', s.home, 'codex');
+  store.record(login.id, { windows: [
+    { kind: 'five_hour', title: '5-hour', remainingPercent: 100, resetsAt: new Date(2026, 11, 10, 5, 19).toISOString() },
+    { kind: 'weekly', title: 'Weekly', remainingPercent: 100, resetsAt: new Date(2026, 11, 10, 7, 45, 47).toISOString() },
+  ] });
+  const line = () => usageLine(store.usageFor(login), s.clock.now());
+  assert.equal(line(), '5-hour 100% left (resets 5:19 am), weekly 100% left (resets 7:45 am)');
+  s.clock.advance(5 * 3_600_000);
+  assert.equal(line(), '5-hour 100% left, weekly 100% left (resets 7:45 am)');
+});
+
 test('usageLine', () => {
   const now = new Date(2026, 9, 27, 9, 0).getTime(); // a Tuesday, local time
   const at = (d: number, h: number, m = 0) => new Date(2026, 9, d, h, m).toISOString();
@@ -703,9 +717,9 @@ test('usageLine', () => {
   assert.equal(usageLine(u(room, { blocked: true, notice: 'Individual spend limit reached' }), now), 'limit reached');
   assert.equal(
     usageLine(u([{ kind: 'five_hour', title: '5-hour', remainingPercent: 89.4, resetsAt: at(27, 15, 40) }, { kind: 'weekly', title: 'Weekly', remainingPercent: 78, resetsAt: at(29, 13) }, { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 5 }]), now),
-    '5-hour 89% left, weekly 78% left, resets Thu 1 pm',
+    '5-hour 89% left (resets 3:40 pm), weekly 78% left (resets Thu 1 pm)',
   );
-  assert.equal(usageLine(u([{ kind: 'five_hour', title: '5-hour', remainingPercent: 20, resetsAt: at(27, 15, 40) }, { kind: 'weekly', title: 'Weekly', remainingPercent: 78 }]), now), '5-hour 20% left, weekly 78% left, resets 3:40 pm');
+  assert.equal(usageLine(u([{ kind: 'five_hour', title: '5-hour', remainingPercent: 20, resetsAt: at(27, 15, 40) }, { kind: 'weekly', title: 'Weekly', remainingPercent: 78 }]), now), '5-hour 20% left (resets 3:40 pm), weekly 78% left');
   assert.equal(usageLine(u([{ kind: 'weekly', title: 'Weekly', remainingPercent: 93, resetsAt: new Date(2026, 10, 5, 6).toISOString() }]), now), 'weekly 93% left, resets 5 Nov 6 am');
   assert.equal(usageLine(u([{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: at(27, 15, 40) }], { blocked: true }), now), 'limit reached, resets 3:40 pm');
   assert.equal(usageLine(u([{ kind: 'weekly', title: 'Weekly', remainingPercent: 50 }], { stale: true, readAt: new Date(2026, 9, 27, 6, 2).toISOString() }), now), 'weekly 50% left (as of 6:02 am)');
