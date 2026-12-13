@@ -1131,9 +1131,13 @@ export class AgentPluginsStore {
         }
         removeTree(dest);
       }
-      // Read-only before it's in place, so it's never there writable.
+      // Read-only before it's in place, so it's never there writable. macOS
+      // refuses to rename a folder its owner can't write (EACCES), so there
+      // the top folder alone is locked just after the move; all in it already is.
       lockTree(tmp);
+      if (platform === 'darwin') fs.chmodSync(tmp, 0o700);
       fs.renameSync(tmp, dest);
+      if (platform === 'darwin') fs.chmodSync(dest, 0o500);
       return expected;
     } catch (e) {
       if (fs.existsSync(tmp)) removeTree(tmp);
