@@ -1003,6 +1003,48 @@ test('a successfully fetched empty list offers no models', () => {
   assert.equal(pinned.model, undefined);
 });
 
+// A login's list can lose a model after the thread picked it (an older
+// Codex CLI lists fewer). Codex refuses every turn on it with its own error.
+for (const where of ['pinned', 'pool'] as const) test(`a ${where} thread whose model left its login's list runs its next turn on one the login offers`, async () => {
+  const older = [modelChoice('gpt-old-sol'), modelChoice('gpt-old-astra')];
+  const fake = new FakeAccounts([{ ...listedLogin('codex', 'codex', [modelChoice('gpt-new-astra'), ...older]), defaultModel: 'gpt-new-astra' }]);
+  const adapter = new FakeAdapter('codex');
+  const h = makeHarness(undefined, where === 'pool' ? { pools: [{ id: 'main', title: 'Main', accountIds: ['codex'] }] } : {}, { adapters: { codex: adapter }, accounts: fake });
+  const { thread } = h.runner.create({ text: 'Start', model: 'gpt-new-astra', ...(where === 'pool' ? { poolId: 'main' } : { accountId: 'codex' }) });
+  await tick();
+  assert.equal(adapter.last.opts.model, 'gpt-new-astra');
+  adapter.last.result('completed', 0);
+  await tick();
+  fake.base = [{ ...listedLogin('codex', 'codex', older), defaultModel: 'gpt-new-astra' }];
+  h.runner.send(thread.id, 'Carry on');
+  await tick();
+  assert.equal(h.runner.get(thread.id).model, 'gpt-old-sol');
+  assert.deepEqual(adapter.last.models, ['gpt-old-sol']);
+  assert.match(notes(h, thread.id).at(-1)!, /gpt-new-astra is no longer in codex's model list, so this thread now uses gpt-old-sol/);
+  // Said once: the next turn has nothing to change.
+  const said = notes(h, thread.id).length;
+  adapter.last.result('completed', 0);
+  await tick();
+  h.runner.send(thread.id, 'And again');
+  await tick();
+  assert.equal(notes(h, thread.id).length, said);
+});
+
+test('a thread keeps its model while its login\'s list is still loading', async () => {
+  const fake = new FakeAccounts([listedLogin('codex', 'codex', [modelChoice('gpt-new-astra')])]);
+  const adapter = new FakeAdapter('codex');
+  const h = makeHarness(undefined, {}, { adapters: { codex: adapter }, accounts: fake });
+  const { thread } = h.runner.create({ text: 'Start', accountId: 'codex', model: 'gpt-new-astra' });
+  await tick();
+  adapter.last.result('completed', 0);
+  await tick();
+  fake.base = [listedLogin('codex', 'codex')];
+  h.runner.send(thread.id, 'Carry on');
+  await tick();
+  assert.equal(h.runner.get(thread.id).model, 'gpt-new-astra');
+  assert.deepEqual(adapter.last.models, []);
+});
+
 test('an unlisted ACP model is never passed through to Claude', () => {
   const grok = new FakeAdapter('grok');
   const accounts = new FakeAccounts([listedLogin('claude', 'claude'), listedLogin('grok', 'grok')]);

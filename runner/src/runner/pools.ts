@@ -334,6 +334,40 @@ export const poolsPart = {
     return (model && this.modelFits(account, model) ? model : undefined) ?? account.defaultModel;
   },
 
+  // Before a turn: a saved model the thread's login no longer lists (an
+  // older Codex CLI lists fewer, a plan changed) would be refused by the
+  // CLI on every turn, with its own error. The thread takes the model a
+  // new thread on that login would, else the list's first, and says so.
+  // A list still loading (or empty) decides nothing, and a schedule's
+  // fallback has its own move (beforeTurn).
+  dropUnlistedModel(this: Runner, st: ThreadState): void {
+    const { rec, rt } = st;
+    const account = this.accounts.get(rec.accountId);
+    if (!rec.model || rec.modelFallback || !account || account.provider !== rec.provider || !account.models?.length) return;
+    // Claude Code takes ids its list doesn't show (a dated id, a context
+    // suffix), so a Claude thread's model is left to it.
+    if (account.provider === 'claude' || this.modelFits(account, rec.model)) return;
+    const was = rec.model;
+    const hadEffort = rec.effort;
+    const usual = this.newThreadModel(account, this.clock.now(), false);
+    const model = usual && modelRow(account, usual) ? usual : account.models[0].id;
+    const checked = this.checkSettings(account, model, rec.effort);
+    rec.model = model;
+    delete rec.explicitModel;
+    if (checked.effort) rec.effort = checked.effort;
+    else delete rec.effort;
+    if (rt.session) {
+      const gen = rt.generation;
+      const left = () => this.cli(st, { kind: 'leave', gen });
+      rt.session.setModel(model).catch(left);
+      if (rec.effort !== hadEffort) rt.session.setEffort(rec.effort).catch(left);
+    }
+    rec.updatedAt = this.isoNow();
+    const text = `${was} is no longer in ${account.title}'s model list, so this thread now uses ${modelTitle(account, model)}. You can pick another in the model picker.`;
+    for (const note of [text, ...checked.notes]) this.emit(st, { type: 'system.note', text: note }, rt.turn?.turnId);
+    this.markDirty(st);
+  },
+
   // The logins as this thread's turns on each would see them (viewForModel),
   // for the pickers and waits: an `agy` login by its model's group.
   modelViews(this: Runner, rec: ThreadRecord, accounts: Account[], now: number): Account[] {

@@ -3467,6 +3467,8 @@ export class Runner {
     this.netWait(st, { kind: 'turnStarted', turnId: msg.turnId });
     try {
       if (!scheduledStart) this.beforeTurn(st);
+      // After any move, so a pool thread first goes to a login with its model.
+      this.dropUnlistedModel(st);
     } catch (e) {
       rt.turn = undefined;
       this.markDirty(st);

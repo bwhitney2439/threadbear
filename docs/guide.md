@@ -2092,7 +2092,7 @@ Grok always trusts) Grok threads need Full access;
 take the folder out of Grok's trusted folders (`/hooks-untrust`) to use Ask
 or Auto. Denying a card ends Grok's turn, as it does in Grok's own app. Grok,
 Gemini and OpenCode models that support effort levels each list theirs in the
-model picker, and the effort you pick is the one the thread runs at. Small jobs (titles,
+model picker, and the effort you pick is the one the thread runs at. If a login stops offering a thread's model (an older Codex lists fewer models, say), the thread's next turn runs on a model that login does offer, and a note in the thread names both; pick another in the model picker if you like. Claude threads keep their model. Small jobs (titles,
 summaries, the librarian and fuzzy Wake when…) run on the pool you pick in
 Settings > Models, trying Claude first, then Codex, then Grok or OpenCode
 logins in that same pool when a provider is out of room, or in any custom
