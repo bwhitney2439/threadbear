@@ -524,15 +524,15 @@ still `-32602`.)
   default, with a `system.note` ("sonnet isn't a Codex model, so this
   thread uses GPT-6.1-Sol").
 - A login's list can lose a model a thread already has (an older Codex CLI
-  lists fewer, a plan changes). Before each turn, a thread on a provider
-  other than Claude whose `model` its login's loaded, non-empty list no
-  longer has takes `defaults.models[provider]` if the login lists it, else
-  the account's default if listed, else the list's first model, with a
-  `system.note` ("gpt-6.3-astra is no longer in codex-main's model list, so
-  this thread now uses GPT-6.2-Sol. You can pick another in the model
-  picker."). A pool thread first moves to a login that has its model, as
-  before. A list still loading changes nothing, and a schedule's
-  `modelFallback` keeps its own rule.
+  lists fewer, a plan changes). Before each turn, a thread pinned to its
+  login, on a provider other than Claude, whose `model` its login's loaded,
+  non-empty list no longer has takes `defaults.models[provider]` if the
+  login lists it, else the account's default if listed, else the list's
+  first model, with a `system.note` ("gpt-6.3-astra is no longer in
+  codex-main's model list, so this thread now uses GPT-6.2-Sol. You can
+  pick another in the model picker."). A pool thread is left to its pool's
+  fallback (settings.md, "Pools"), and one with `modelFallback: false`
+  keeps its model. A list still loading changes nothing.
 - An effort the model doesn't list in `effortLevels` (when known) is dropped
   with a note; when other models on the same account list `effortLevels`, a
   model that omits them takes no effort level. `ultra` on a provider with

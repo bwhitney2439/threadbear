@@ -408,12 +408,13 @@ export const poolsPart = {
   // older Codex CLI lists fewer, a plan changed) would be refused by the
   // CLI on every turn, with its own error. The thread takes the model a
   // new thread on that login would, else the list's first, and says so.
-  // A list still loading (or empty) decides nothing, and a schedule's
-  // fallback has its own move (beforeTurn).
+  // A list still loading (or empty) decides nothing. A pool thread's
+  // fallback has its own move (beforeTurn), and a schedule that opted out
+  // of fallback keeps its model.
   dropUnlistedModel(this: Runner, st: ThreadState): void {
     const { rec, rt } = st;
     const account = this.accounts.get(rec.accountId);
-    if (!rec.model || rec.modelFallback || !account || account.provider !== rec.provider || !account.models?.length) return;
+    if (!rec.model || this.allowsModelFallback(rec) || rec.modelFallback === false || !account || account.provider !== rec.provider || !account.models?.length) return;
     // Claude Code takes ids its list doesn't show (a dated id, a context
     // suffix), so a Claude thread's model is left to it.
     if (account.provider === 'claude' || this.modelFits(account, rec.model)) return;

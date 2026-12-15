@@ -1017,12 +1017,20 @@ for (const where of ['pinned', 'pool'] as const) test(`a ${where} thread whose m
   assert.equal(adapter.last.opts.model, 'gpt-new-astra');
   adapter.last.result('completed', 0);
   await tick();
-  fake.base = [{ ...listedLogin('codex', 'codex', older), defaultModel: 'gpt-new-astra' }];
+  // A pinned thread is this check's; a pool thread's own fallback moves it
+  // to the login's default first (needsScheduledFallback).
+  fake.base = [{ ...listedLogin('codex', 'codex', older), defaultModel: where === 'pool' ? 'gpt-old-sol' : 'gpt-new-astra' }];
   h.runner.send(thread.id, 'Carry on');
   await tick();
-  assert.equal(h.runner.get(thread.id).model, 'gpt-old-sol');
-  assert.deepEqual(adapter.last.models, ['gpt-old-sol']);
-  assert.match(notes(h, thread.id).at(-1)!, /gpt-new-astra is no longer in codex's model list, so this thread now uses gpt-old-sol/);
+  if (where === 'pinned') {
+    assert.equal(h.runner.get(thread.id).model, 'gpt-old-sol');
+    assert.deepEqual(adapter.last.models, ['gpt-old-sol']);
+    assert.match(notes(h, thread.id).at(-1)!, /gpt-new-astra is no longer in codex's model list, so this thread now uses gpt-old-sol/);
+  } else {
+    assert.equal(h.runner.get(thread.id).model, undefined);
+    assert.equal(adapter.last.opts.model, undefined);
+    assert.match(notes(h, thread.id).at(-1)!, /gpt-new-astra is unavailable on codex.*uses gpt-old-sol/);
+  }
   // Said once: the next turn has nothing to change.
   const said = notes(h, thread.id).length;
   adapter.last.result('completed', 0);
