@@ -16,6 +16,7 @@ import type { Config } from './config.ts';
 import { CONVEX_BIN } from './convex-keys.ts';
 import { convexEnv, localOnly, readConvexAdmin, SELF_HOSTED_ENV_FILE, type ConvexAdmin } from './convex-admin.ts';
 import { convexPoster, forbiddenText, readSyncKey, type Post } from './sync.ts';
+import { experimentOn } from './experiments.ts';
 
 type Run = { ok: boolean; out: string; err: string };
 type Ssh = (host: string, command: string, input?: string) => Run;
@@ -315,7 +316,7 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
     if (sub === 'add' && localOnly(url)) return fail(`This Mac's backend is on this Mac only (${url}, from setup --self-hosted --local), so another Mac can't reach it. To add one, move it somewhere the other Mac can reach first: ./threadbear setup --self-hosted --tailnet, or --self-hosted --url and --site-url (docs/self-hosting.md).`);
     if (sub === 'add') return await add(rest[0], f, call, deps.ssh ?? realSsh, print, fail, url, cfg.sync.runnerId, cfg.sync.site);
     if (sub === 'logins') return await logins(rest, f, call, print, fail);
-    if (sub === 'memory') return await memory(rest, f, call, print, fail, cfg.sync.runnerId);
+    if (sub === 'memory') return await memory(rest, f, call, print, fail, cfg.sync.runnerId, experimentOn(cfg.home, 'sharedMemory') || experimentOn(cfg.home, 'memoryVault'));
     // After a rotation, what the old key could have left (auditCommand).
     return fail('tb runner add <name> --ssh <host> | --out <file> [--id <runnerId>], tb runner list, tb runner logins [<runnerId> <provider:email>... | none], tb runner memory [<runnerId> on|off], tb runner revoke <runnerId>, tb runner check [--ssh <host>], or tb runner rotate-owner [--finish].');
   } catch (e) {
@@ -458,8 +459,9 @@ async function logins(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
 // only this Mac's word, and gives a runner the files only once it's `on`.
 // `off` also has that runner remove the copy it has, so it's how one never
 // chosen is cleared: the app's switch shows both as off.
+const NO_MEMORY = 'Shared memory and the memory vault are both off on this Mac';
 type MemoryRow = { runnerId: string; name: string; access: string };
-async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation', fn: string, a: Record<string, unknown>) => Promise<unknown>, print: (s: string) => void, fail: (s: string) => number, ownId: string | undefined): Promise<number> {
+async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation', fn: string, a: Record<string, unknown>) => Promise<unknown>, print: (s: string) => void, fail: (s: string) => number, ownId: string | undefined, sharing: boolean): Promise<number> {
   const [id, word, ...more] = rest;
   if (id === undefined) {
     const rows = ((await call('query', 'sync:listRunnerMemoryAccess', {})) ?? []) as MemoryRow[];
@@ -468,11 +470,15 @@ async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
     const said = (a: string) => (a === 'on' ? 'on' : a === 'off' ? 'off' : 'not chosen (gets nothing, and keeps any copy it already has)');
     for (const r of rows) print(`${clean(r.runnerId, 64)}  ${clean(r.name, 60)}  ${said(r.access)}`);
     print("tb runner memory <runnerId> on gives that runner this Mac's rules and memory notes; off stops that and has it remove its copy.");
+    if (!sharing) print(NO_MEMORY + ', so no runner gets any now.');
     return 0;
   }
   if (!validRunnerId(id)) return fail(`${JSON.stringify(clean(id, 80))} isn't a runner id: tb runner memory lists them.`);
   if (id === ownId) return fail(`${id} is this Mac's own runner id: the memory is its own already.`);
   if ((word !== 'on' && word !== 'off') || more.length) return fail(`Say on or off: tb runner memory ${id} on.`);
+  // As the app's switch (memory-access.ts): on needs memory to give. Ben, 18
+  // Dec: it said "gets this Mac's memory now" with both off, and nothing went.
+  if (word === 'on' && !sharing) return fail(`${NO_MEMORY}, so it has no memory to give. Switch one on in Settings > Advanced > Experiments first.`);
   await call('mutation', 'sync:setRunnerMemoryAccess', { runnerId: id, access: word });
   print(word === 'on' ? `Runner ${id} gets this Mac's memory now, within a minute or so of its next check (with shared memory or the memory vault on there).` : `Runner ${id} gets none of this Mac's memory now, and removes the copy it has at its next check (files changed there since stay).`);
   return 0;

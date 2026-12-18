@@ -690,11 +690,29 @@ test("a Mac whose runner.json is JSON but not an object gets nothing written ove
   }
 });
 
+// 18 Dec 2026: Ben's MacBook had shared memory and the memory vault both off,
+// and `tb runner memory <id> on` said the Mac mini "gets this Mac's memory
+// now". Nothing went. The app's switch already refuses that (memory-access.ts).
+test('tb runner memory refuses on while this Mac shares no memory, and the list says so', async () => {
+  const s = setup();
+  const before = s.calls.length;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'on'], {}, s.deps), 1);
+  assert.equal(s.calls.length, before);
+  assert.match(s.printed.at(-1)!, /Shared memory and the memory vault are both off on this Mac/);
+  // Off still goes through: it's how a copy is removed.
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'off'], {}, s.deps), 0);
+  assert.equal(s.calls.at(-1)?.fn, 'sync:setRunnerMemoryAccess');
+  s.printed.length = 0;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory'], {}, s.deps), 0);
+  assert.match(s.printed.join('\n'), /both off on this Mac, so no runner gets any now/);
+});
+
 // 16 Dec 2026: which runners get this Mac's memory is its word, set here or
 // in Settings > Runners. Never chosen gets nothing; `off` also removes the
 // copy a runner has, which is how one that was never chosen is cleared.
 test("tb runner memory lists each keyed runner's switch and sets one on or off", async () => {
   const s = setup();
+  fs.writeFileSync(path.join(s.cfg.home, 'runner.json'), JSON.stringify({ experiments: { sharedMemory: true } }));
   assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'on'], {}, s.deps), 0);
   assert.deepEqual(s.calls.at(-1), { fn: 'sync:setRunnerMemoryAccess', args: { key: 'owner-key', runnerId: 'cb921b2447ea', access: 'on' } });
   assert.match(s.printed.at(-1)!, /gets this Mac's memory now/);
