@@ -108,6 +108,7 @@ public struct MessageHistory: Sendable, Equatable {
         let wokeBy: Int = m.wokeBy?.count ?? 0
         n += buttons * 256
         n += wokeBy * 256
+        n += m.noteCard == nil ? 0 : 256
         return n
     }
 
