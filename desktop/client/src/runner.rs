@@ -182,6 +182,20 @@ impl RpcError {
         matches!(self.code, NOT_CONNECTED | CLOSED | TIMED_OUT)
     }
 
+    /// It may have gone through all the same: the connection closed with it
+    /// on its way, no answer came in time, or this Mac's runner says so of
+    /// Convex, on a send to another runner (`data.mayHaveArrived`).
+    pub fn may_have_arrived(&self) -> bool {
+        matches!(self.code, CLOSED | TIMED_OUT) || self.unconfirmed_by_convex()
+    }
+
+    /// This Mac's runner passed it to Convex and heard nothing back.
+    pub fn unconfirmed_by_convex(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| d["mayHaveArrived"] == true)
+    }
+
     /// A send (or `threads.update`) the restarting runner refused before
     /// taking it, so sending again can't make two: "Thread not found" from
     /// a runner that has let the idle thread go, or its handing-over
@@ -1232,5 +1246,23 @@ mod tests {
         assert!(e(NOT_CONNECTED, "Not connected to the runner").turned_away_by_restart());
         // It may have arrived: that's for `send_through_restart` to find out.
         assert!(!e(CLOSED, "The connection to the runner closed").turned_away_by_restart());
+    }
+
+    #[test]
+    fn what_may_have_arrived() {
+        let e = |code, data: Option<Value>| RpcError {
+            code,
+            message: "x".into(),
+            data,
+        };
+        assert!(e(TIMED_OUT, None).may_have_arrived());
+        assert!(e(CLOSED, None).may_have_arrived());
+        assert!(!e(NOT_CONNECTED, None).may_have_arrived());
+        // Another runner's thread: Convex never confirmed it (22 Dec 2026,
+        // a message the other Mac had already taken, said not to have gone).
+        let unconfirmed = e(-32000, Some(json!({ "mayHaveArrived": true })));
+        assert!(unconfirmed.may_have_arrived() && unconfirmed.unconfirmed_by_convex());
+        assert!(!e(-32000, None).may_have_arrived());
+        assert!(!e(-32000, Some(json!({ "other": 1 }))).may_have_arrived());
     }
 }

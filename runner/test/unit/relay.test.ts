@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
+import { convexPoster } from '../../src/sync.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { RemoteThread, RemoteThreads } from '../../src/thread-index.ts';
@@ -94,7 +95,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing'; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
+type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -142,6 +143,7 @@ function harness(opts: HarnessOpts = {}) {
         if (fn === 'relay:remoteMessages') return { messages: opts.rows ?? rows, hasMore: false };
         if (fn === 'relay:queueCommand') {
           if (opts.queueFails === 'missing') throw Object.assign(new Error('queue failed'), { data: { kind: 'notFound', message: 'no such thread' } });
+          if (opts.queueFails instanceof Error) throw opts.queueFails;
           if (opts.queueFails) throw new Error('Convex is away');
           return `cmd${++commandN}`;
         }
@@ -173,6 +175,37 @@ function harness(opts: HarnessOpts = {}) {
   });
   return { relay, calls, subs, published, subscribed, clock, remote, uploads, moving };
 }
+
+test("a send Convex didn't confirm says it may have arrived; one that never left, or was refused, doesn't", async () => {
+  // Through the real poster, so its wrapping is what's judged.
+  const failure = async (fetchFn: () => Promise<Response>): Promise<Error> => {
+    try {
+      await convexPoster('https://x.convex.cloud', fetchFn as typeof fetch)('mutation', 'relay:queueCommand', {});
+    } catch (e) {
+      return e as Error;
+    }
+    throw new Error('expected it to fail');
+  };
+  const fetchFailed = (cause: object) => () => Promise.reject(new TypeError('fetch failed', { cause }));
+  const code = (c: string, syscall?: string) => Object.assign(new Error(c), { code: c, ...(syscall ? { syscall } : {}) });
+  const cases: [string, () => Promise<Response>, boolean][] = [
+    ['no answer in time', () => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), true],
+    ['the connection dropped', fetchFailed(code('ECONNRESET', 'read')), true],
+    ["a reply that couldn't be read", async () => new Response('<html>', { status: 200 }), true],
+    ['no such host', fetchFailed(code('ENOTFOUND')), false],
+    ["couldn't connect at any address", fetchFailed(new AggregateError([code('ETIMEDOUT', 'connect'), code('EHOSTUNREACH', 'connect')])), false],
+    ['the backend refused it', async () => Response.json({ status: 'error', errorMessage: 'Server Error' }), false],
+  ];
+  for (const [name, fetchFn, unsure] of cases) {
+    const h = harness({ queueFails: await failure(fetchFn) });
+    await assert.rejects(h.relay.call(T, 'threads.send', { threadId: T, text: 'Go' }), (e: RpcError) => {
+      assert.deepEqual(e.data, unsure ? { mayHaveArrived: true } : undefined, name);
+      assert.match(e.message, unsure ? /may still get it\. Look there before trying again/ : /^Couldn't reach mac-mini through Convex: /, name);
+      return true;
+    });
+    assert.equal(h.calls.filter((c) => c.fn === 'relay:queueCommand').length, 1, `${name}: never queued twice`);
+  }
+});
 
 test('it answers only for threads other runners have, and pages in relay seqs', async () => {
   const h = harness();

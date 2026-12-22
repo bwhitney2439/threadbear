@@ -2592,9 +2592,11 @@ impl Threadbear {
             NOT_CONNECTED => "Couldn't reach the runner.".to_owned(),
             CLOSED => "Lost the connection to the runner.".to_owned(),
             TIMED_OUT => "The runner didn't answer in time.".to_owned(),
+            _ if error.unconfirmed_by_convex() => "Convex didn't answer in time.".to_owned(),
             _ => return self.show_error(error.message.clone(), cx),
         };
-        self.show_error(send_failed_text(&what, title, error.code == TIMED_OUT), cx);
+        let unanswered = error.code == TIMED_OUT || error.unconfirmed_by_convex();
+        self.show_error(send_failed_text(&what, title, unanswered), cx);
     }
 
     fn dismiss_error(&mut self, cx: &mut Context<Self>) {

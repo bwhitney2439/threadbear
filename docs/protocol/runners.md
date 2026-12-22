@@ -353,7 +353,12 @@ only way the app opens another runner's thread.
   whose thread is another runner's by the time it's taken.
   The runner watches it with `relay:commandState` (a get by id) until it's
   taken (sends, interrupts) or done (the rest), at most 20 seconds, and
-  answers with the command's `note` as a `-32000` if it failed.
+  answers with the command's `note` as a `-32000` if it failed. When
+  Convex didn't confirm the queueing itself (no answer in time, a dropped
+  connection, an unreadable reply), the command may be queued all the same:
+  the `-32000` carries `data: { mayHaveArrived: true }`, nothing is sent
+  again, and the app treats a send as it does its own unanswered one (kept
+  if it shows up, else its words back in the box, saying it may still arrive).
   `threads.update` and `threads.markSeen` answer `{ thread }` as any runner
   does: the thread's row, with each change made from here on it until the
   row shows it or for a minute at most (without them a markSeen answered

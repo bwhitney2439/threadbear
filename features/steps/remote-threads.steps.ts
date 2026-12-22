@@ -319,3 +319,19 @@ When('the remote runner will lose the open thread on the next update', async fun
   assert.ok(selection?.id);
   await this.app.do({ cmd: 'mock', method: 'vanishOnUpdate', params: { threadId: selection.id } });
 });
+
+Given('Convex never confirms a message, though it arrives', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'unconfirmed', params: { how: 'arrives' } });
+});
+
+Given("Convex never confirms a message, and it doesn't show up", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'unconfirmed', params: { how: 'lost' } });
+});
+
+Then('the unconfirmed send leaves no error and an empty box', async function (this: ThreadbearWorld) {
+  // Past the mock's one second, so its answer has come.
+  await sleep(2000);
+  const d = await this.app.dump();
+  assert.equal(d.error ?? null, null);
+  assert.equal(d.composer?.text ?? '', '');
+});

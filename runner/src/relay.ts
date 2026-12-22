@@ -49,6 +49,7 @@ import type { Notification } from './runner.ts';
 import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
+import { mayHaveArrived } from './network-cause.ts';
 import { CARRY_ON_API_VERSION, CARRY_ON_GONE, CARRY_ON_TEXT_MAX, EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, RpcError, isEffortLevel, isPermissionMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type CouncilProgress, type DesignReview, type ImageRef, type LabReviewLedger, type ReviewDraft, type ReviewShot } from './protocol.ts';
 import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
 import { seal } from './secrets.ts';
@@ -1888,7 +1889,13 @@ export class Relay {
       if (threadId && data?.kind === 'notFound' && data.message === 'no such thread') {
         throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
       }
-      throw new RpcError(ErrorCode.other, `Couldn't reach ${name} through Convex: ${(e as Error)?.message ?? e}`);
+      const why = (e as Error)?.message ?? e;
+      // No answer isn't a no: the command may be queued, and that runner may
+      // have acted on it already. Said, so nobody sends it twice (22 Dec 2026).
+      if (mayHaveArrived(e)) {
+        throw new RpcError(ErrorCode.other, `Convex didn't confirm that in time, so ${name} may still get it. Look there before trying again. (${why})`, { mayHaveArrived: true });
+      }
+      throw new RpcError(ErrorCode.other, `Couldn't reach ${name} through Convex: ${why}`);
     }
     const subscribe = src.subscribe;
     if (!subscribe) return { state: 'pending' };

@@ -64,7 +64,7 @@ import type { ConvexUse, ConvexUseTally } from './convex-use.ts';
 import { cutSafely } from './safe-cut.ts';
 import { isPlaceNote } from './place-notes.ts';
 import { siteOf } from './convex-admin.ts';
-import { withNetworkCause } from './network-cause.ts';
+import { replyLost, withNetworkCause } from './network-cause.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
@@ -1223,7 +1223,7 @@ export function convexPoster(url: string, fetchFn: typeof fetch = fetch): Post {
     const body = (await res.json().catch((e: unknown) => {
       // A write may already have committed. Keep the read failure useful
       // without copying JSON parser snippets from the private response.
-      throw withNetworkCause(new Error(`Couldn't read the Convex reply (HTTP ${res.status})`, { cause: e }));
+      throw withNetworkCause(replyLost(new Error(`Couldn't read the Convex reply (HTTP ${res.status})`, { cause: e })));
     })) as { status?: string; value?: unknown; errorMessage?: string; errorData?: unknown } | undefined;
     if (!res.ok || !body || body.status !== 'success') {
       // A ConvexError's data (`{ kind, message }`), as the Convex client
