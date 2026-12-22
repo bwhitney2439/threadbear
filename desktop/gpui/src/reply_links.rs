@@ -586,13 +586,9 @@ impl ThreadPane {
             FileLinkAction::for_click(command, remote, opens_in_its_app(&path), file_click())
         });
         // Another Mac's file isn't on this one: it's read into the pane
-        // through its runner, whichever way it's opened, and isn't revealed.
+        // through its runner, whichever way it's opened.
         if remote {
-            if action == FileLinkAction::Finder {
-                open_gate::reveal(&path, Origin::OtherMac, cx);
-            } else {
-                self.preview_in_pane(&path, file.lines, cx);
-            }
+            self.preview_in_pane(&path, file.lines, cx);
             return;
         }
         let meta = match policy::local_metadata(Path::new(&path)) {
@@ -902,12 +898,14 @@ fn link_menu(
             )
         }
         Some(LinkTarget::File(file)) => {
+            let remote = entity.read(cx).summary.is_remote();
             let app = file
                 .as_ref()
-                .filter(|_| !entity.read(cx).summary.is_remote())
+                .filter(|_| !remote)
                 .and_then(|f| open_gate::opening_app(&f.path))
                 .map(|a| a.name);
-            let entries = rules::file_link_menu(file.is_some(), app.as_deref(), file_click());
+            let entries =
+                rules::file_link_menu(file.is_some(), remote, app.as_deref(), file_click());
             fill_menu(
                 menu,
                 &entries,

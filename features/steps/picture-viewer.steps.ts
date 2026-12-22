@@ -21,13 +21,21 @@ When('a reply with two screenshots on back-to-back lines streams in', async func
   await streamScreenshots(this, '\n');
 });
 
-When('I click the second screenshot in the reply', async function (this: ThreadbearWorld) {
-  const tip = 'Enlarge upload-times.png';
-  await this.until('the second screenshot on screen', async () => {
-    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as { label: string }[];
+async function clickReplyPicture(world: ThreadbearWorld, file: string) {
+  const tip = `Enlarge ${file}`;
+  await world.until(`${file} on screen`, async () => {
+    const labels = JSON.parse(await world.app.do({ cmd: 'labels' })) as { label: string }[];
     return labels.some(l => l.label === tip);
   });
-  await this.app.do({ cmd: 'click', tip });
+  await world.app.do({ cmd: 'click', tip });
+}
+
+When('I click the second screenshot in the reply', async function (this: ThreadbearWorld) {
+  await clickReplyPicture(this, 'upload-times.png');
+});
+
+When('I click the picture {string} in the reply', async function (this: ThreadbearWorld, file: string) {
+  await clickReplyPicture(this, file);
 });
 
 When('I click picture {int} of the row of {int} pictures', async function (this: ThreadbearWorld, number: number, count: number) {

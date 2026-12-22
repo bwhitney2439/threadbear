@@ -231,6 +231,22 @@ test('at most fifty messages are read in one call, and thirty pictures of each',
   assert.equal(many.length, 30);
 });
 
+// A picture an agent shows in its reply on the other Mac (22 Dec 2026): the
+// Mac app drew only its words, though that runner puts it up for the phone.
+test("the owner key reads a reply's own picture by its message and address, and nothing else", async () => {
+  const s = await setup();
+  const src = '/Users/b/x/chart.png';
+  for (const seq of [8, 9]) await s.ctx.db.insert('replyImages', { threadId: 'B', seq, path: src, src, storageId: s.file(`chart-${seq}`), mediaType: 'image/png', width: 40, height: 30 });
+  await s.ctx.db.insert('replyImages', { threadId: 'B', seq: 9, path: '/Users/b/x/clip.mp4', src: '/Users/b/x/clip.mp4', storageId: s.file('clip'), mediaType: 'video/mp4' });
+  await s.ctx.db.insert('replyImages', { threadId: 'B', seq: 9, path: '/Users/b/x/gone.png', src: '/Users/b/x/gone.png', storageId: 'file-never-stored', mediaType: 'image/png' });
+  const read = (more: Record<string, unknown>) => call(s.ctx, relay.replyPicture, { key: OWNER, threadId: 'B', seq: 8, src, ...more });
+  // The file as it was when that reply was written, though a later one shows it again.
+  assert.deepEqual(await read({}), { url: 'https://files.example/chart-8', mediaType: 'image/png' });
+  assert.deepEqual(await read({ seq: 9 }), { url: 'https://files.example/chart-9', mediaType: 'image/png' });
+  for (const other of [{ seq: 7 }, { threadId: 'other' }, { src: '/Users/b/x/other.png' }, { seq: 9, src: '/Users/b/x/clip.mp4' }, { seq: 9, src: '/Users/b/x/gone.png' }, { seq: 1.5 }]) assert.equal(await read(other), null, JSON.stringify(other));
+  assert.equal(await outcome(read({ key: MINI_KEY })), 'forbidden');
+});
+
 // The row says how many pictures its message came with (API 87), so the
 // relay doesn't guess from the words, and the relay's reads carry it.
 test("a message row's picture count is kept and read back by the relay, and a bad one is left off", async () => {

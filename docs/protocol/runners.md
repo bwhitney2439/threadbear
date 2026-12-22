@@ -286,8 +286,18 @@ only way the app opens another runner's thread.
   used last. A path in this runner's own inbox (a picture the app has just
   sent to that runner, drawn in the bubble it keeps until the message shows)
   answers with that file. Any other path is `-32000`, `Files on another runner
-  are kept there for now.` Pictures in replies and pinned ones stay as they
-  were: only the phone and the website show them.
+  are kept there for now.` Pinned pictures stay as they were: only the phone
+  and the website show them.
+- **Pictures in replies.** A picture an agent shows in its reply
+  (`![chart](/a/chart.png)`) is drawn by the Mac app from what the owning
+  runner put up for the phone. The app asks `files.read` for
+  `threadbear-relay:<threadId>/<seq>/Reply <address as written>`, `seq` being
+  the reply's row there (its `itemId` is `relay-<seq>`), and the runner finds
+  it with `relay:replyPicture { key, threadId, seq, src }` → `{ url, mediaType }`
+  or null (owner only, pictures only). One in a reply less than 5 minutes old
+  is asked about every 2 seconds for 20 seconds while it goes up; one that
+  isn't there is `-32000` saying it didn't reach Convex, and asking again
+  later can find it.
 - **Reads.** A thread is watched only while a client is subscribed to it,
   through `relay:remoteTail` (its newest 15 rows) and `relay:remoteThread`
   (its one row); a minute after the last subscriber goes, both stop. Older

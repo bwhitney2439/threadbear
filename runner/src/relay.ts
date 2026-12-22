@@ -196,6 +196,13 @@ const FILE_MOST_BYTES = 48 * 1024 * 1024;
 // that Mac's own: its thread, its row's seq and which picture.
 const NOT_UP = /^threadbear-relay:([^/]+)\/(\d{1,16})\/Picture (\d{1,3})$/;
 const notUpPath = (threadId: string, seq: number, n: number) => `threadbear-relay:${threadId}/${seq}/Picture ${n}`;
+// A picture an agent shows in its reply there, as the app names it: the
+// thread, the reply's row and the address as the agent wrote it
+// (desktop/gpui/src/remote_pictures.rs, reply_place).
+const IN_REPLY = /^threadbear-relay:([^/]+)\/(\d{1,16})\/Reply (.{1,4096})$/;
+const REPLY_PICTURE_FN = 'relay:replyPicture';
+// How often one still going up is asked about, for PICTURE_WAIT_MS.
+const REPLY_PICTURE_EVERY_MS = 2_000;
 const KEPT_THERE = 'Files on another runner are kept there for now.';
 // A send or a new thread with pictures answers within this, as the app gives
 // up on one at 120 s (RPCClient.sendTimeout) and then puts the draft back
@@ -1799,9 +1806,12 @@ export class Relay {
    * that wasn't up (notUpPath) waits while it's going up, and is otherwise
    * asked of the backend again. And a picture in this runner's own inbox:
    * the app draws a message it has just sent there with the paths it sent,
-   * until that runner shows it. Any other file stays there.
+   * until that runner shows it. A picture in a reply there comes by its
+   * reply (IN_REPLY). Any other file stays there.
    */
   async readFile(runnerId: string, path: string, maxBytes?: number): Promise<RelayFile> {
+    const inReply = IN_REPLY.exec(path);
+    if (inReply) return this.readReplyPicture(runnerId, path, { threadId: inReply[1]!, seq: Number(inReply[2]), src: inReply[3]! }, maxBytes);
     let found: { picture: RelayPicture; at: string } | undefined;
     // By the runner the index lists each thread on now: a watch follows a move only at its next call.
     const watches = [...this.watches.values()].filter((w) => (this.find(w.threadId)?.runnerId ?? w.runnerId) === runnerId).sort((a, b) => b.usedAt - a.usedAt);
@@ -1846,15 +1856,39 @@ export class Relay {
       if (!picture) throw new RpcError(ErrorCode.other, `That picture didn't reach Convex from ${this.runnerName(runnerId)}, so it's only there.`);
       found = { picture, at: row.at };
     }
+    return this.fetchPicture(path, found.picture, found.at, maxBytes);
+  }
+
+  private async fetchPicture(path: string, picture: { url: string; mediaType: string }, at: string, maxBytes?: number): Promise<RelayFile> {
     const download = this.deps.source()?.download;
     if (!download) throw new RpcError(ErrorCode.other, KEPT_THERE);
     let bytes: Uint8Array;
     try {
-      bytes = await download(found.picture.url);
+      bytes = await download(picture.url);
     } catch (e) {
       throw new RpcError(ErrorCode.other, `Couldn't get that picture from Convex: ${(e as Error)?.message ?? e}`);
     }
-    return fileOf(path, bytes, found.picture.mediaType, found.at, maxBytes);
+    return fileOf(path, bytes, picture.mediaType, at, maxBytes);
+  }
+
+  // That runner sends a reply's words, then uploads its pictures: one in a
+  // reply that has just come is asked about until it's up, an older one once.
+  private async readReplyPicture(runnerId: string, path: string, which: { threadId: string; seq: number; src: string }, maxBytes?: number): Promise<RelayFile> {
+    if (this.find(which.threadId)?.runnerId !== runnerId) throw new RpcError(ErrorCode.other, KEPT_THERE);
+    const now = () => this.deps.clock.now();
+    const at = Date.parse(this.watches.get(which.threadId)?.rows.get(which.seq)?.at ?? '');
+    const until = Math.abs(now() - at) < FRESH_MS ? now() + PICTURE_WAIT_MS : 0;
+    for (;;) {
+      let picture: { url: string; mediaType: string } | null;
+      try {
+        picture = (await this.read(REPLY_PICTURE_FN, which)) as typeof picture;
+      } catch (e) {
+        throw new RpcError(ErrorCode.other, `Couldn't get that picture from Convex: ${sayWhy(e)}`);
+      }
+      if (picture) return this.fetchPicture(path, picture, new Date(Number.isFinite(at) ? at : now()).toISOString(), maxBytes);
+      if (now() >= until) throw new RpcError(ErrorCode.other, `That picture didn't reach Convex from ${this.runnerName(runnerId)}, so it's only there.`);
+      await new Promise<void>((resolve) => this.deps.clock.setTimeout(resolve, REPLY_PICTURE_EVERY_MS));
+    }
   }
 
   // ---------------------------------------------------------------- actions

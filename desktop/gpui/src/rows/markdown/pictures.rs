@@ -1,7 +1,10 @@
-// Pictures with a paragraph to themselves in a local reply: one picture, or
+// Pictures with a paragraph to themselves in a reply: one picture, or
 // several on back-to-back lines (Markdown makes those one paragraph). Each
 // is drawn full width, one under the other. The kit still handles pictures
 // among words and pictures wrapped in a link, at the height of a line.
+// Another Mac's are asked of its runner, with a box saying where each has got
+// until it comes (remote_pictures.rs).
+use crate::remote_pictures::{self, ReplyPictures};
 use crate::style::{self, px};
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
 use gpui_kit::prelude::*;
@@ -9,10 +12,14 @@ use gpui_kit::*;
 use markdown::mdast::Node;
 use threadbear_core::reducer::ImageRef;
 
-pub(crate) struct Pictures;
+pub(crate) struct Pictures {
+    /// How to ask for them, in another Mac's reply; None in this Mac's.
+    pub(crate) theirs: Option<ReplyPictures>,
+}
 
 #[derive(Clone)]
 struct Picture {
+    /// The file, or another Mac's place for it (`ReplyPictures::place`).
     path: String,
     offset: usize,
 }
@@ -39,10 +46,15 @@ impl MarkdownPlugin for Pictures {
         for child in &paragraph.children {
             match child {
                 Node::Image(image) => {
-                    let path = super::picture_path(&image.url)
-                        .filter(|path| super::is_picture_file(path))?;
+                    let path = match &self.theirs {
+                        Some(theirs) => theirs.place(&image.url)?,
+                        None => super::picture_path(&image.url)
+                            .filter(|path| super::is_picture_file(path))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    };
                     pictures.push(Picture {
-                        path: path.to_string_lossy().into_owned(),
+                        path,
                         offset: cx.offset() + child.position()?.start.offset,
                     });
                     alts.push(image.alt.clone());
@@ -69,17 +81,15 @@ impl MarkdownPlugin for Pictures {
         let Some(Group(pictures)) = node.data::<Group>() else {
             return div();
         };
-        div().children(
-            pictures
-                .iter()
-                .filter_map(|picture| framed(picture, window, cx)),
-        )
+        div().children(pictures.iter().filter_map(|picture| match &self.theirs {
+            Some(theirs) => Some(asked(picture, theirs, cx)),
+            None => here(picture, window, cx),
+        }))
     }
 }
 
-/// One picture at its natural width (or the reply's, if narrower), framed,
-/// opening in the viewer on click.
-fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
+/// One of this Mac's.
+fn here(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
     // Use the same budgeted decode as other reply pictures. Let the
     // frame set the height from the available width: the image element
     // alone reserves its full height even when its parent is narrower.
@@ -89,12 +99,69 @@ fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
     let Some(Ok(image)) = load(window, cx) else {
         return None;
     };
+    Some(framed(picture, image, None, cx))
+}
+
+/// One of another Mac's: the picture once it has come, till then a box saying
+/// where it's got. One that couldn't be got says why on hover, and a click
+/// asks again.
+fn asked(picture: &Picture, theirs: &ReplyPictures, cx: &mut App) -> Div {
+    let got = remote_pictures::shown_or_asked(&theirs.runner, &picture.path, &theirs.client, cx);
+    let words = remote_pictures::words(&got, &theirs.runner_name).unwrap_or_default();
+    let why = match got {
+        remote_pictures::Picture::Ready(image) => {
+            return framed(picture, image, Some(&theirs.runner), cx)
+        }
+        remote_pictures::Picture::Failed(why) => Some(why),
+        _ => None,
+    };
+    let tile = div()
+        .id(("reply-picture", picture.offset))
+        .w_full()
+        .h(px(96.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(style::code_background(cx))
+        .border(gpui_kit::px(0.5))
+        .border_color(style::card_border(cx))
+        .text_size(px(style::size::WORK - 1.))
+        .text_color(style::faint_text(cx))
+        .child(div().min_w_0().truncate().child(words));
+    let row = div().py(px(4.));
+    let Some(why) = why else {
+        return row.child(tile);
+    };
+    let (runner, path) = (theirs.runner.clone(), picture.path.clone());
+    row.child(
+        crate::highlights::tipped(tile.cursor_pointer(), format!("{why} Click to try again."))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                remote_pictures::retry(&runner, &path, cx);
+                cx.refresh_windows();
+            }),
+    )
+}
+
+/// A picture at its natural width (or the reply's, if narrower), framed,
+/// opening in the viewer on click. `runner` is the other Mac it's from.
+fn framed(
+    picture: &Picture,
+    image: std::sync::Arc<RenderImage>,
+    runner: Option<&str>,
+    cx: &mut App,
+) -> Div {
     let size = image.size(0);
     let width = size.width.0 as f32;
     let height = size.height.0 as f32;
     let path = picture.path.clone();
     let name = threadbear_core::highlights::last_component(&path).to_owned();
-    let pressed = path.clone();
+    // Copy reads the file, so only one here has it on its menu.
+    let pressed = runner.is_none().then(|| path.clone());
+    let runner = runner.map(str::to_owned);
     let accent = style::accent(cx);
     // An overlay keeps the picture at its natural width and doesn't
     // reflow the rest of the reply when the stroke gets thicker.
@@ -111,34 +178,35 @@ fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
             // A selection in the surrounding text would take focus from the viewer.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, move |event, _, _| {
-                gpui_kit::base::text::note_pressed_image(pressed.clone().into(), event.position)
+                if let Some(path) = pressed.clone() {
+                    gpui_kit::base::text::note_pressed_image(path.into(), event.position)
+                }
             }),
         format!("Enlarge {name}"),
     )
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         let picture = ImageRef::new(&path, "");
+        let runner = runner.clone();
         window.defer(cx, move |window, cx| {
-            crate::viewer::open_from_tile(&[picture], 0, None, window, cx)
+            crate::viewer::open_from_tile(&[picture], 0, runner.as_deref(), window, cx)
         });
     });
-    Some(
-        div().py(px(4.)).child(
-            div()
-                .relative()
-                .w_full()
-                .max_w(gpui_kit::px(width))
-                .aspect_ratio(width / height)
-                .child(
-                    img(ImageSource::Render(image))
-                        .id(("reply-picture-img", picture.offset))
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(px(8.))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(frame),
-        ),
+    div().py(px(4.)).child(
+        div()
+            .relative()
+            .w_full()
+            .max_w(gpui_kit::px(width))
+            .aspect_ratio(width / height)
+            .child(
+                img(ImageSource::Render(image))
+                    .id(("reply-picture-img", picture.offset))
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(px(8.))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(frame),
     )
 }

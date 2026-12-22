@@ -206,6 +206,34 @@ export const picturesAtSeqs = query({
   },
 });
 
+// How many pictures of one reply replyPicture looks through.
+const REPLY_PICTURES_MAX = 200;
+
+/**
+ * A picture an agent shows in its reply (`![chart](/a/chart.png)`) on
+ * another runner: what that runner put up for the phone, found by the
+ * reply's seq and the address as written. Null when it isn't up. Owner only:
+ * the main Mac's runner answers the app's files.read with it
+ * (runner/src/relay.ts). No API number of its own: a runner that asks a
+ * backend without it says what it says for a picture that isn't there.
+ */
+export const replyPicture = query({
+  args: { key: v.string(), threadId: v.string(), seq: v.number(), src: v.string() },
+  returns: v.union(v.null(), v.object({ url: v.string(), mediaType: v.string() })),
+  handler: async (ctx, { key, threadId, seq, src }) => {
+    await runnerAuth(ctx, key, 'replyPicture');
+    if (!isSeq(seq)) return null;
+    let read = 0;
+    for await (const img of ctx.db.query('replyImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId).eq('seq', seq))) {
+      if (++read > REPLY_PICTURES_MAX) break;
+      if (img.src !== src || !img.mediaType.startsWith('image/')) continue;
+      const url = await ctx.storage.getUrl(img.storageId);
+      if (url) return { url, mediaType: img.mediaType };
+    }
+    return null;
+  },
+});
+
 // A review id and its opaque still/media source (runner/src/phone-reviews.ts).
 const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
 const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;

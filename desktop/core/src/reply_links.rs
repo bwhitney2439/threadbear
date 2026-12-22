@@ -91,7 +91,12 @@ impl FileLinkAction {
         opens_in_its_app: bool,
         chosen: FileLinkAction,
     ) -> FileLinkAction {
-        if command_key || (!remote && opens_in_its_app) {
+        // Another Mac's file has no copy here for an app or Finder, whatever
+        // Default says: it's shown in the pane, or the pane says why not.
+        if remote {
+            return FileLinkAction::Panel;
+        }
+        if command_key || opens_in_its_app {
             return FileLinkAction::App;
         }
         chosen
@@ -557,8 +562,15 @@ pub const DEFAULT_SYMBOL: &str = "cursorarrow.click";
 
 /// A file link's right-click menu (`FileLinkMenu`): the ways to open it,
 /// Copy Path, and Default. `found` is whether the link names a file; `app`
-/// is the app the system opens it in.
-pub fn file_link_menu(found: bool, app: Option<&str>, click: FileLinkAction) -> Vec<LinkMenuEntry> {
+/// is the app the system opens it in. Another Mac's file (`remote`) has no
+/// copy here for an app or Finder, so it's offered neither (22 Dec 2026: Reveal
+/// in Finder there could only fail).
+pub fn file_link_menu(
+    found: bool,
+    remote: bool,
+    app: Option<&str>,
+    click: FileLinkAction,
+) -> Vec<LinkMenuEntry> {
     if !found {
         return vec![LinkMenuEntry::Note {
             title: "Couldn't Find This File".to_owned(),
@@ -567,6 +579,7 @@ pub fn file_link_menu(found: bool, app: Option<&str>, click: FileLinkAction) -> 
     }
     let mut menu: Vec<LinkMenuEntry> = FileLinkAction::OPEN
         .into_iter()
+        .filter(|a| !remote || *a == FileLinkAction::Panel)
         .map(|a| LinkMenuEntry::Item {
             title: a.title(app),
             symbol: a.symbol(),
@@ -946,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_file_links_menu_has_its_ways_to_open_copy_path_and_default() {
-        let menu = file_link_menu(true, Some("Xcode"), FileLinkAction::Panel);
+        let menu = file_link_menu(true, false, Some("Xcode"), FileLinkAction::Panel);
         let titles: Vec<&str> = menu.iter().map(LinkMenuEntry::title).collect();
         assert_eq!(
             titles,
@@ -978,7 +991,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            file_link_menu(false, None, FileLinkAction::Automatic)
+            file_link_menu(false, false, None, FileLinkAction::Automatic)
                 .iter()
                 .map(LinkMenuEntry::title)
                 .collect::<Vec<_>>(),
@@ -986,9 +999,26 @@ mod tests {
         );
         // With no app found for it.
         assert_eq!(
-            file_link_menu(true, None, FileLinkAction::Automatic)[1].title(),
+            file_link_menu(true, false, None, FileLinkAction::Automatic)[1].title(),
             "Open in Default App"
         );
+    }
+
+    #[test]
+    fn another_macs_file_is_never_offered_an_app_or_finder() {
+        let menu = file_link_menu(true, true, None, FileLinkAction::Finder);
+        assert_eq!(
+            menu.iter().map(LinkMenuEntry::title).collect::<Vec<_>>(),
+            ["Open in Panel", "---", "Copy Path", "---", "Default"]
+        );
+        for chosen in FileLinkAction::DEFAULTS {
+            for command in [false, true] {
+                assert_eq!(
+                    FileLinkAction::for_click(command, true, false, chosen),
+                    FileLinkAction::Panel
+                );
+            }
+        }
     }
 
     #[test]

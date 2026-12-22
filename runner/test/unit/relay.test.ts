@@ -95,7 +95,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
+type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean | 'missing' | Error; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; replyPicture?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -125,6 +125,7 @@ function harness(opts: HarnessOpts = {}) {
       post: async (kind, fn, args) => {
         calls.push({ kind, fn, args });
         if (fn === 'relay:picturesAtSeqs') return opts.pictures?.(args) ?? [];
+        if (fn === 'relay:replyPicture') return opts.replyPicture?.(args) ?? null;
         if (fn === 'sync:remoteBody') return opts.remoteBody?.(args) ?? null;
         if (fn === 'relay:remoteThread') return opts.row?.() ?? idle;
         if (fn === 'relay:remoteMessages' && opts.readMessages) return opts.readMessages(args);
@@ -1925,6 +1926,53 @@ test('a picture answers for the runner its thread has moved to', async () => {
   h.remote.threads[0] = { ...h.remote.threads[0]!, runnerId: 'cloud' };
   assert.ok((await h.relay.readFile('cloud', '/Users/b/inbox/p3-1.png')).size > 0);
   await assert.rejects(h.relay.readFile('mac-mini', '/Users/b/inbox/p3-1.png'), /kept there for now/);
+});
+
+// A picture an agent shows in its reply there (22 Dec 2026): the app names
+// it by its thread, the reply's seq and its address as written.
+const replyPlace = (seq: number, src: string, id = T) => `threadbear-relay:${id}/${seq}/Reply ${src}`;
+const replyCalls = (h: ReturnType<typeof harness>) => h.calls.filter((c) => c.fn === 'relay:replyPicture');
+
+test("files.read answers a reply's picture on another runner, by its reply and address", async () => {
+  const h = harness({ apiVersion: PICTURES, replyPicture: () => ({ url: 'https://files.example/chart', mediaType: 'image/png' }) });
+  const path = replyPlace(5, '/Users/b/my shots/chart.png');
+  const read = await h.relay.readFile('mac-mini', path);
+  assert.equal(Buffer.from(read.data, 'base64').toString(), 'bytes at https://files.example/chart');
+  assert.deepEqual([read.path, read.mediaType, read.truncated], [path, 'image/png', false]);
+  assert.deepEqual(replyCalls(h).map((c) => c.args), [{ key: 'owner', threadId: T, seq: 5, src: '/Users/b/my shots/chart.png' }]);
+  // Only a thread that runner has.
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/chart.png', 'other')), /kept there for now/);
+  await assert.rejects(h.relay.readFile('elsewhere', path), /kept there for now/);
+  assert.equal(replyCalls(h).length, 1);
+});
+
+test("a new reply's picture is waited for while it goes up; an old one that never went says so at once", async () => {
+  let up: unknown = null;
+  const fresh: RelayRow[] = [{ seq: 5, role: 'assistant', text: '![c](/Users/b/c.png)', turn: 'aaaa1111', at: ago(5) }, { seq: 3, role: 'assistant', text: '![c](/Users/b/c.png)', turn: 'aaaa1111', at: ago(3600) }];
+  const h = harness({ apiVersion: PICTURES, rows: fresh, replyPicture: () => up });
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(3, '/Users/b/c.png')), /didn't reach Convex from mac-mini/);
+  assert.equal(replyCalls(h).length, 1);
+  const tick = async () => {
+    await settle();
+    h.clock.advance(2000);
+    await settle();
+  };
+  const reading = h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png'));
+  await tick();
+  up = { url: 'https://files.example/late', mediaType: 'image/png' };
+  await tick();
+  assert.equal(Buffer.from((await reading).data, 'base64').toString(), 'bytes at https://files.example/late');
+  // One that doesn't come is given up on.
+  up = null;
+  const never = h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png')).then(() => 'read', (e: Error) => e.message);
+  for (let i = 0; i < 11; i++) await tick();
+  assert.match(await never, /didn't reach Convex from mac-mini/);
+});
+
+test("a reply's picture says why when Convex can't be asked", async () => {
+  const h = harness({ apiVersion: PICTURES, replyPicture: () => { throw new Error('fetch failed'); } });
+  await assert.rejects(h.relay.readFile('mac-mini', replyPlace(5, '/Users/b/c.png')), /Couldn't get that picture from Convex: fetch failed/);
 });
 
 test('the same path in two threads of one runner answers from the thread read last', async () => {

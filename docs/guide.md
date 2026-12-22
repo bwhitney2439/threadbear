@@ -532,7 +532,10 @@ offers to always open that kind there ("Always open .tandem in Tandem"),
 so your own apps' files stop asking. To take that back, remove the entry
 from `trustedOpeners` in `desktop-links.json` in the data folder and restart the app.
 Another Mac's program never opens here, and its replies never show
-pictures from this Mac.
+pictures from this Mac: a picture in one comes from that Mac, through your
+Convex backend, once that Mac has sent it up. If it didn't arrive, its place
+says so; click it to try again. Other files on that Mac can't be opened or
+shown in Finder from here.
 
 On a Mac, selected words offer Look Up, Translate, Services and, where the
 Mac supports it, Writing Tools. The app menu's Services uses the selection

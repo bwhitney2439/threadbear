@@ -147,6 +147,17 @@ pub(crate) fn starts_with_heading(text: &str) -> bool {
 /// fetched: what an agent writes can't make the app load an address by
 /// itself.
 pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
+    pictures_drawn(text, |url| {
+        local && picture_path(url).is_some_and(|path| is_picture_file(&path))
+    })
+}
+
+/// `pictures`, keeping as pictures those `drawn` says yes to: another Mac's
+/// reply draws the ones that Mac puts up (`remote_pictures::put_up`).
+pub(crate) fn pictures_drawn(
+    text: &str,
+    drawn: impl Fn(&str) -> bool,
+) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     if !text.contains("![") {
         return Cow::Borrowed(text);
@@ -157,7 +168,7 @@ pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
     let mut swaps: Vec<(usize, usize, String)> = Vec::new();
     collect_images(&tree, &mut |image| {
         let Some(at) = &image.position else { return };
-        if local && picture_path(&image.url).is_some_and(|path| is_picture_file(&path)) {
+        if drawn(&image.url) {
             return;
         }
         let alt = if image.alt.is_empty() {
@@ -1147,6 +1158,15 @@ mod tests {
             "another Mac's thread draws none from here"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        // A reply there keeps the ones that Mac puts up, as written, and
+        // still never a web one.
+        assert_eq!(
+            super::pictures_drawn(
+                "![map](/there/map.png)\n\n![web](https://x.y/c.png)",
+                crate::remote_pictures::put_up
+            ),
+            "![map](/there/map.png)\n\n[\\[web\\]](<https://x.y/c.png>)"
+        );
     }
 
     /// What the image loader is handed for a picture's address: the file,
