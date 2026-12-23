@@ -1582,6 +1582,24 @@ test('S7b: a cut that never gets applied holds a build up for a minute, not one 
     assert.deepEqual([...new Set(spanOf(await c.pass(2 * HOUR)))].sort(), [NOV, TODAY].sort());
   }));
 
+// Where the test after this one got to on a slow machine (23 Dec 2026): the
+// thread read again by its own retry, so the cut waited in the look only.
+test("S7b: a cut that has come only with a read_thread's look counts for a build, its thread read before", () =>
+  using({}, async (c) => {
+    await c.say(B, 'longrun');
+    await flushed(c);
+    const call = <T>(ask: object) => c.inner.index.call<T>(ask as never, PATIENCE_MS);
+    await until(async () => (await readSeq(c, B)).includes('longrun'), 'read');
+    assert.equal(await call<boolean>({ kind: 'cutsWait' }), false);
+    // Behind a look at a big one, so the worker is asked before it gets to this.
+    const big = '44444444-dddd-4000-8000-000000000001';
+    new Thread(path.join(c.home, 'threads'), big).add(FIRST, ...Array.from({ length: 4000 }, (_, i) => user(`filler ${i} ${'x y z '.repeat(200)}`)));
+    const [, , waiting] = await Promise.all([call({ threadId: big, kind: 'catchUp', cuts: [], maxMs: 5_000 }), call({ threadId: B, kind: 'catchUp', cuts: [{ from: 1, to: 1 }], maxMs: 5_000 }), call<boolean>({ kind: 'cutsWait' })]);
+    assert.equal(waiting, true);
+    await until(async () => !(await call<boolean>({ kind: 'cutsWait' })), 'cut');
+    assert.equal((await readSeq(c, B)).includes('longrun'), false);
+  }));
+
 test("S7b: a cut sent with a read_thread's look counts at once for a build, though the thread's file couldn't be read before", () =>
   using({}, async (c) => {
     await c.say(B, 'longrun');

@@ -278,10 +278,11 @@ function cutsOf(id: string): Cut[] {
   return cutsById.get(id) ?? NO_CUTS;
 }
 
-// Whether a cut sent here is still to be applied. One whose file couldn't be
-// read counts only while its next try is due: that applies it, or not.
+// Whether a cut sent here is still to be applied, one that came with a look
+// (`urgent`) too. One whose file couldn't be read counts only while its next
+// try is due: that applies it, or not.
 function cutsDue(): boolean {
-  const next = [...live, ...[...failed].flatMap(([id, f]) => (f.due <= Date.now() ? [id] : []))];
+  const next = [...urgent.map((u) => u.threadId), ...live, ...[...failed].flatMap(([id, f]) => (f.due <= Date.now() ? [id] : []))];
   return next.some((id) => index!.cutsWait(id, cutsOf(id)));
 }
 
