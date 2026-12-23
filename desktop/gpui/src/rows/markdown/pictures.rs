@@ -7,6 +7,7 @@
 use crate::remote_pictures::{self, ReplyPictures};
 use crate::style::{self, px};
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use markdown::mdast::Node;
@@ -162,6 +163,8 @@ fn framed(
     // Copy reads the file, so only one here has it on its menu.
     let pressed = runner.is_none().then(|| path.clone());
     let runner = runner.map(str::to_owned);
+    let place = crate::viewer::Place::default();
+    let places = crate::viewer::Places::of(vec![place.clone()], Some(cx.theme().background));
     let accent = style::accent(cx);
     // An overlay keeps the picture at its natural width and doesn't
     // reflow the rest of the reply when the stroke gets thicker.
@@ -188,8 +191,9 @@ fn framed(
         cx.stop_propagation();
         let picture = ImageRef::new(&path, "");
         let runner = runner.clone();
+        let places = places.clone();
         window.defer(cx, move |window, cx| {
-            crate::viewer::open_from_tile(&[picture], 0, runner.as_deref(), window, cx)
+            crate::viewer::open_from_tile(&[picture], 0, &places, runner.as_deref(), window, cx)
         });
     });
     div().py(px(4.)).child(
@@ -207,6 +211,7 @@ fn framed(
                     .rounded(px(8.))
                     .object_fit(ObjectFit::Contain),
             )
+            .child(place.tracker())
             .child(frame),
     )
 }
