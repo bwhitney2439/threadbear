@@ -220,12 +220,14 @@ export function remoteChecks(hosts, root, opts, io = {}) {
 // A run that failed without naming a test file (npm couldn't start, was
 // killed, or died before the tests reported) gets the whole suite once more,
 // as that isn't a test failing, and update.ts won't try this tree again.
-// Both runs give up on a test after 5 minutes, and end once the tests are
-// done even if one left a server open (package.json's test script has the
-// same flags). Without them a test that failed with its socket still open
+// The full run gives up on a test after 5 minutes (package.json's test
+// script), the rerun after 15: on a 16 GB MacBook out of memory, landing
+// tests that pass went past 5 even alone, and held the runner off main
+// (23 Dec 2026). Both end once the tests are done even if one left a server
+// open. Without them a test that failed with its socket still open
 // held the run, and so the runner, off main for 48 minutes on 29 Oct, until
 // it was stopped by hand.
-export const TEST_LIMITS = ['--test-timeout=300000', '--test-force-exit'];
+export const RERUN_LIMITS = ['--test-timeout=900000', '--test-force-exit'];
 export function unitTests(c, opts, io = {}) {
   const { say = console.log } = io;
   // On Windows, only the files that cover what Windows alone runs
@@ -243,7 +245,7 @@ export function unitTests(c, opts, io = {}) {
       say(`The second run passed (first run's output: ${e.logFile})`);
       return;
     }
-    step(`Rerunning ${files.join(', ')}`, c.node ?? process.execPath, ['--import=./test/helpers/clean-env.ts', '--test', '--test-reporter=spec', '--test-concurrency=1', ...TEST_LIMITS, ...files], opts, io);
+    step(`Rerunning ${files.join(', ')}`, c.node ?? process.execPath, ['--import=./test/helpers/clean-env.ts', '--test', '--test-reporter=spec', '--test-concurrency=1', ...RERUN_LIMITS, ...files], opts, io);
     say(`Flaky: ${files.join(', ')} failed in the full run and passed alone (first run's output: ${e.logFile})`);
   }
 }

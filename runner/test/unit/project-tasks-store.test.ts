@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { patiently } from '../helpers/patience.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 import { ProjectTaskStore, SINCE_OVERLAP_MS, answerParseView, drainTaskMethods, taskMethods, type ProjectTask, type TasksSource } from '../../src/project-tasks-store.ts';
 import { taskRouter } from '../../src/handover.ts';
@@ -1175,17 +1176,18 @@ test('a task shows the fields the model is still filling, from its first update 
   rpc['tasks.update']({ taskId: task.id, priority: 'low' });
   assert.deepEqual((store.forDisplay(store.get(task.id)!) as Shown).autoFilling, ['title', 'due']);
 
+  const filling = (id: string) => (store.forDisplay(store.get(id)!) as Shown).autoFilling;
   answer();
-  await settle();
-  assert.equal((store.forDisplay(store.get(task.id)!) as Shown).autoFilling, undefined);
+  await patiently(() => filling(task.id) === undefined);
+  assert.equal(filling(task.id), undefined);
   assert.equal(shownIn(task.id).at(-1), undefined, 'an update says it is done');
 
   // A short line asks for no title, and a failing model still lets go.
   const failing = taskMethods(store, { autoFill: () => Promise.reject(new Error('boom')) });
   const short = failing['tasks.create']({ title: 'Call the bank', autoFields: ['title', 'due'] }) as { task: Shown };
   assert.deepEqual(short.task.autoFilling, ['due']);
-  await settle();
-  assert.equal((store.forDisplay(store.get(short.task.id)!) as Shown).autoFilling, undefined);
+  await patiently(() => filling(short.task.id) === undefined);
+  assert.equal(filling(short.task.id), undefined);
 
   // Nothing automatic, or no model: nothing shows as filling.
   const none = rpc['tasks.create']({ title: 'Typed', details: 'Typed details' }) as { task: Shown };

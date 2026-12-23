@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+// @ts-expect-error a plain .mjs script, no types
+import { filesAtOnce } from '../helpers/files-at-once.mjs';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { NO_SIGNALS_ON_WINDOWS } from '../helpers/platform.ts';
 import { test } from 'node:test';
@@ -271,4 +273,15 @@ test('reporters count a helper failure against the test file even without entryF
   }
   assert.deepEqual(await collect(failedFiles(stream())), ['/repo/test/uses.test.mjs', '/repo/test/killed.test.mjs']);
   assert.deepEqual(await collect(passedFiles(stream())), ['/repo/test/ok.test.mjs']);
+});
+
+test('how many files run at once: by the cores, and never more than the memory holds', () => {
+  const gb = (n: number) => n * 1024 ** 3;
+  assert.equal(filesAtOnce(18, gb(48), undefined), 27, 'an M5 Max');
+  assert.equal(filesAtOnce(16, gb(31.3), undefined), 24, 'a 32 GB cloud box, which says a little less');
+  assert.equal(filesAtOnce(8, gb(16), undefined), 7);
+  assert.equal(filesAtOnce(12, gb(16), undefined), 8, 'the 16 GB MacBook of 23 Dec 2026');
+  assert.equal(filesAtOnce(4, gb(1), undefined), 1);
+  assert.equal(filesAtOnce(12, gb(16), '20'), 20, 'THREADBEAR_TEST_CONCURRENCY is kept to');
+  assert.equal(filesAtOnce(12, gb(16), 'lots'), 8);
 });

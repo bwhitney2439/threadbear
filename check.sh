@@ -671,6 +671,10 @@ runner_unit_tests() {
   # (update.test.ts holds them together). A test's stand-in checkout without
   # it runs node --test, as before.
   local run=(node ./test/helpers/run-test-files.mjs --import=./test/helpers/clean-env.ts --test-timeout=300000 --test-force-exit --test-reporter=spec)
+  # A file run again alone gets 15 minutes a test (the last limit given
+  # counts): on a Mac out of memory, landing tests that pass went past 5
+  # (23 Dec 2026). scripts/deploy-steps.mjs's rerun has the same.
+  local patient=(--test-timeout=900000)
   local times=()
   if [ ! -f "$dir/test/helpers/run-test-files.mjs" ]; then
     run=(node --import=./test/helpers/clean-env.ts --test --test-timeout=300000 --test-force-exit --test-reporter=spec)
@@ -732,7 +736,7 @@ runner_unit_tests() {
     mv "$log" "$round_log"
     [ "${#record[@]}" = 0 ] || alone=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.alone")
     # (With the times, so one that passes here no longer goes first.)
-    if ! unit_tests "$alone_log" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
+    if ! unit_tests "$alone_log" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 "${patient[@]}" \
         ${alone[@]+"${alone[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${stopped_files[@]}"; then
       UNIT_FAILED_FILES="${stopped_files[*]}"
       if ! plain "$UNIT_FAILED_FILES" '^test/unit/[A-Za-z0-9._/-]+( test/unit/[A-Za-z0-9._/-]+)*$'; then UNIT_FAILED_FILES=""; fi
@@ -772,7 +776,7 @@ runner_unit_tests() {
     # test of theirs skipped, are the ones recorded. Codex's review.)
     local again=()
     [ "${#record[@]}" = 0 ] || again=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.again")
-    if unit_tests "$relog" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
+    if unit_tests "$relog" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 "${patient[@]}" \
         ${again[@]+"${again[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${files[@]}"; then
       record_test_passes "$passed.again"
       # The tests that failed the first time: the spec reporter's ✖ lines,

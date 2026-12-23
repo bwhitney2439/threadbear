@@ -94,6 +94,7 @@ test('unitTests: failed files are rerun alone, not the whole suite', () => {
   assert.equal(calls[1].cmd, c.node);
   assert.ok(calls[1].args.includes('test/unit/flaky.test.ts'));
   assert.ok(calls[1].args.includes('--test-concurrency=1'));
+  assert.ok(calls[1].args.includes('--test-timeout=900000'), 'longer than the full run gave it');
   assert.ok(said.some((s) => /^Flaky: test\/unit\/flaky\.test\.ts/.test(s)), said.join('\n'));
 });
 

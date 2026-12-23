@@ -17,7 +17,7 @@
 // files with no time yet before them all. The order changes nothing else:
 // each file still runs in a process of its own. And on a machine with 12
 // cores or more it runs more files at once than node would
-// (defaultConcurrency, below).
+// (files-at-once.mjs), as long as it has the memory for them.
 //
 // Options, spelt as node's own (only these):
 //   --import=<module>    loaded first in each file's process
@@ -42,6 +42,7 @@ import { compose } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { run } from 'node:test';
 import * as builtin from 'node:test/reporters';
+import { filesAtOnce } from './files-at-once.mjs';
 
 const reporters = [];
 const destinations = [];
@@ -132,21 +133,6 @@ if (times) {
 const order = files.map((f, i) => [f, failedBefore.has(key(f)) ? 1 : 0, took.get(key(f)) ?? Infinity, i]);
 order.sort((a, b) => b[1] - a[1] || b[2] - a[2] || a[3] - b[3]);
 
-// How many files at once, with no --test-concurrency: node's one fewer than
-// the cores, except on a machine with 12 or more, where half as many again
-// as it has. Most files spend their time waiting on processes they start,
-// not working: the cloud box's 16 ran at a load of 9 with node's 15, and
-// with 24 the whole run took 138 s rather than 200, with nothing failing
-// that hadn't (24 Nov 2026). A machine with fewer is left as it was:
-// Tinker Desk's 8 also run other threads' builds. THREADBEAR_TEST_CONCURRENCY
-// sets it, as for scripts/test-windows.mjs.
-function defaultConcurrency() {
-  const asked = Number(process.env.THREADBEAR_TEST_CONCURRENCY);
-  if (Number.isInteger(asked) && asked > 0) return asked;
-  const cores = os.availableParallelism();
-  return cores >= 12 ? Math.floor(cores * 1.5) : Math.max(cores - 1, 1);
-}
-
 // Every reporter loaded before the run starts, and all of them attached at
 // once, as node does: one attached after the events began would miss some.
 const loaded = [];
@@ -209,7 +195,7 @@ if (process.platform === 'darwin') await useAppleGit();
 
 const stream = run({
   files: order.map(([f]) => f),
-  concurrency: concurrency === true ? defaultConcurrency() : concurrency,
+  concurrency: concurrency === true ? filesAtOnce(os.availableParallelism(), os.totalmem(), process.env.THREADBEAR_TEST_CONCURRENCY) : concurrency,
   ...(timeout ? { timeout } : {}),
   forceExit,
   signal: stopped.signal,
