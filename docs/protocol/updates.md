@@ -766,7 +766,11 @@ threads with background work. A shell or sub-agent counts as stuck when
 its output file under `/tmp/claude-<uid>/<project>/<session>/tasks/` (a
 sub-agent's links to its transcript) was made more than 30 minutes ago
 and hasn't been written for 30 minutes, and, for a shell, it and
-everything under it used under 2 seconds of CPU between two looks. The
+everything under it used under 2 seconds of CPU between two looks. That
+is counted process by process, never from the total: a process that ends
+takes its CPU out of the total, so a test run with a process per file
+seemed to do nothing (23 Dec). One that had used 2 seconds or more at the
+last look and has ended since also counts as work. The
 shells are found under the thread's CLI (the process whose arguments
 carry `--resume=<session>` or `--session-id=<session>`) and matched to
 their jobs by the output file on their stdout. Monitors are left alone;
@@ -793,7 +797,12 @@ log, a sub-agent waiting on its own `tb land`) is left alone while that
 landing is within its three hours too: nothing ties the two together, and
 the agent was told once per copy of a sub-agent's repeated wait loop, so
 the same notice seemed to come four times (19 Nov). Once the landing has
-gone or run past its time, they're judged as usual. Codex's background terminals leave no files,
+gone or run past its time, they're judged as usual. A shell that only
+sleeps (nothing under it but shells and a `sleep`) is left alone while
+another shell of the same thread is working, for three hours at most from
+when that was first seen: it may be a script of the thread's own waiting
+its turn behind that one, which `ps` can't tell from a loop that never
+ends. Once nothing else works, it's judged as usual. Codex's background terminals leave no files,
 so Codex threads aren't looked at.
 
 The thread gets one message from the runner (origin `runner`) listing

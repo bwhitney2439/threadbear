@@ -590,3 +590,71 @@ test('a probe given to it is used on every platform', async () => {
   assert.equal(h.clock.pending(), timers + 1);
   jobs.stop();
 });
+
+// One look at the job's shell, as ps would show it: pid, CPU so far, command.
+const seen = (taskId: string | undefined, procs: [pid: number, cpu: number, command: string][]): BackgroundShell => ({
+  taskId,
+  cpuSeconds: procs.reduce((sum, [, cpu]) => sum + cpu, 0),
+  commands: procs.map(([, , command]) => command.split(' ')[0].split('/').pop()!),
+  processes: procs.map(([pid, cpuSeconds, command]) => ({ pid, cpuSeconds, command, startedAt: 0 })),
+});
+
+// A quiet job (its output goes to files of its own), looked at every five
+// minutes with the shells each look finds. Says how many nudges after each.
+async function looks(each: BackgroundShell[][]) {
+  const { h, probe, jobs, thread, s } = setUp();
+  s.out({ kind: 'tasks', tasks: [{ id: 'q1', type: 'local_bash', kind: 'shell', description: 'Run all tests' }] });
+  s.result('completed');
+  const sid = session(h);
+  const started = h.clock.now();
+  probe.files.set('q1', { startedAt: started, lastOutputAt: started });
+  h.clock.advance(QUIET_MS);
+  const told: number[] = [];
+  for (const shells of each) {
+    probe.shellsBySession.set(sid, shells);
+    h.clock.advance(5 * MIN);
+    await jobs.sweep();
+    told.push(nudges(h, thread.id).length);
+  }
+  return told;
+}
+
+// 23 Dec: a test run, one process per file, was called stuck because the CPU
+// of each finished file left the total with it.
+test('a run whose processes come and go is working, though its total CPU drops', async () => {
+  const run = (pid: number, cpu: number) => [seen('q1', [[1, 0.1, 'zsh'], [2, 0.2, 'xargs'], [pid, cpu, 'node --test']])];
+  // The next file has used 8 s where the last had used 40; then the next has
+  // only just started, but the one before it did real work and has ended.
+  assert.deepEqual(await looks([run(10, 40), run(11, 8), run(12, 0.3), run(12, 9)]), [0, 0, 0, 0]);
+  // The same pid, used again for a new process.
+  assert.deepEqual(await looks([run(10, 40), run(10, 8)]), [0, 0]);
+});
+
+test('a job whose processes stay and do nothing is still told about, and so is one left behind by a finished one', async () => {
+  const hung = [seen('q1', [[1, 0.1, 'zsh'], [2, 0.2, 'npm'], [3, 50, 'node --test']])];
+  assert.deepEqual(await looks([hung, hung]), [0, 1]);
+  const both = [seen('q1', [[1, 0.1, 'zsh'], [3, 50, 'node --test'], [4, 30, 'node --test']])];
+  assert.deepEqual(await looks([both, hung, hung]), [0, 0, 1]);
+});
+
+test('a loop that never ends is told about though each of its sleeps is a new process', async () => {
+  const loop = (pid: number) => [seen('q1', [[1, 0.1 + pid / 100, 'zsh'], [pid, 0.01, 'sleep 20']])];
+  assert.deepEqual(await looks([loop(10), loop(11)]), [0, 1]);
+});
+
+// The thread's own queue: a script that sleeps until another run lets go of a lock.
+test("a sleeping wait beside another of the thread's shells that is working is left alone, for three hours at most", async () => {
+  const wait = seen('q1', [[1, 0.1, 'zsh'], [2, 0.1, '/bin/zsh suite.sh'], [3, 0, 'sleep 20']]);
+  const other = (cpu: number) => seen(undefined, [[20, 0.1, '/bin/zsh suite.sh'], [21, cpu, 'node --test']]);
+  // The other one works, then has gone: the wait is judged as usual.
+  assert.deepEqual(await looks([[wait, other(10)], [wait, other(90)], [wait, other(200)], [wait]]), [0, 0, 0, 1]);
+  // The other one is dead itself.
+  assert.deepEqual(await looks([[wait, other(10)], [wait, other(10)]]), [0, 1]);
+  // Not a wait: a dead program gets no such time.
+  const dead = seen('q1', [[1, 0.1, 'zsh'], [2, 5, 'node --test']]);
+  assert.deepEqual(await looks([[dead, other(10)], [dead, other(90)]]), [0, 1]);
+  // Beside work that never ends.
+  const told = await looks(Array.from({ length: 40 }, (_, i) => [wait, other(i * 60)]));
+  assert.equal(told[35], 0);
+  assert.equal(told.at(-1), 1);
+});

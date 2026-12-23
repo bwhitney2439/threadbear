@@ -15,7 +15,7 @@ import { IS_WINDOWS } from './platform.ts';
 // shell. Every few minutes this looks at idle Claude threads with
 // background work and sends the thread a message about any job that has
 // been going a while, hasn't written output for as long, and (a shell)
-// used next to no CPU since the last look. The agent checks on it and
+// did next to no work since the last look (worked()). The agent checks on it and
 // stops it or carries on; it asks Mike if it can't tell. Once per job.
 //
 // A job that waits on Mike by design is left alone until its own timeout:
@@ -49,7 +49,7 @@ export type TaskFile = { startedAt: number; lastOutputAt: number };
 // `processes` are everything under it, with full command lines and when
 // each started, for telling a wait on Mike apart.
 export type BackgroundShell = { taskId?: string; cpuSeconds: number; commands: string[]; processes?: ShellProcess[] };
-type ShellProcess = { command: string; startedAt: number };
+type ShellProcess = { command: string; startedAt: number; pid?: number; cpuSeconds?: number };
 
 // How long past a waiting command's own timeout before it counts as stuck
 // after all: it should have exited by itself by then.
@@ -176,6 +176,43 @@ function waitDeadline(processes: ShellProcess[]): number | undefined {
   return out;
 }
 
+// What a shell had used at one look: its total, and each process's own.
+type CpuLook = { total: number; byPid: Map<number, number> };
+
+function cpuLook(shell: BackgroundShell): CpuLook {
+  const byPid = new Map<number, number>();
+  for (const p of shell.processes ?? []) if (p.pid !== undefined) byPid.set(p.pid, p.cpuSeconds ?? 0);
+  return { total: shell.cpuSeconds, byPid };
+}
+
+// Whether a shell did real work between two looks. Counted per process: a
+// finished one takes its CPU out of the total, so a test run with a process
+// per file could "use" less than nothing while it worked (23 Dec: a dozen
+// false alarms in a day). A process that had done real work and has ended
+// counts too, as the next may have only just started. A wait loop's sleeps
+// come and go as well, but use next to nothing.
+function worked(before: CpuLook, now: CpuLook): boolean {
+  if (!before.byPid.size || !now.byPid.size) return now.total - before.total >= IDLE_CPU_SECONDS;
+  let used = 0;
+  for (const [pid, cpu] of now.byPid) {
+    const had = before.byPid.get(pid) ?? 0;
+    // Less than it had: the pid was given to a new process.
+    used += cpu >= had ? cpu - had : cpu;
+  }
+  if (used >= IDLE_CPU_SECONDS) return true;
+  for (const [pid, had] of before.byPid) if (had >= IDLE_CPU_SECONDS && !now.byPid.has(pid)) return true;
+  return false;
+}
+
+const SHELL_NAMES = new Set(['zsh', 'bash', 'sh', 'dash']);
+
+// Whether a shell is only sleeping: nothing under it but shells and a sleep.
+// From ps a script waiting in a queue and a loop that can never end look the
+// same, so this alone excuses nothing (see `lineSince`).
+function onlySleeps(shell: BackgroundShell): boolean {
+  return shell.commands.includes('sleep') && shell.commands.every((c) => c === 'sleep' || SHELL_NAMES.has(c.replace(/^-/, '')));
+}
+
 export interface Probe {
   taskFile(sessionId: string, taskId: string): Promise<TaskFile | undefined>;
   shells(sessionIds: string[]): Promise<Map<string, BackgroundShell[]>>;
@@ -205,8 +242,16 @@ export class StuckJobs {
   private probe: Probe;
   private timer?: TimerHandle;
   private sweeping = false;
-  // CPU seconds each shell had used at the last look, by thread/task.
-  private cpu = new Map<string, number>();
+  // What each judged shell had used at the last look, by thread/task.
+  private cpu = new Map<string, CpuLook>();
+  // The same for every shell of a session looked at, by session then task or
+  // pid, to see which of a waiting job's neighbours are working.
+  private beside = new Map<string, Map<string, CpuLook>>();
+  // When a job that only sleeps was first left alone because another of the
+  // thread's shells was working, by thread/task: it may be waiting its turn
+  // behind that one (23 Dec: five false alarms for a thread's own test
+  // queue). Three hours at most, as for a landing.
+  private lineSince = new Map<string, number>();
   // When a job waiting on Mike (waitsOnUserMs) stops being left alone, by thread/task.
   private waitDeadline = new Map<string, number>();
   // When the first landing seen under a job started, by thread/task: its
@@ -260,6 +305,7 @@ export class StuckJobs {
     for (const k of this.cpu.keys()) if (!live.has(k)) this.cpu.delete(k);
     for (const k of this.waitDeadline.keys()) if (!live.has(k)) this.waitDeadline.delete(k);
     for (const k of this.landingSince.keys()) if (!live.has(k)) this.landingSince.delete(k);
+    for (const k of this.lineSince.keys()) if (!live.has(k)) this.lineSince.delete(k);
     const nudged: Record<string, string> = {};
     for (const [k, at] of Object.entries(saved.nudged)) if (now - Date.parse(at) < NUDGE_MEMORY_MS) nudged[k] = at;
 
@@ -297,9 +343,21 @@ export class StuckJobs {
       }
     }
 
+    for (const id of this.beside.keys()) if (!quiet.has(id)) this.beside.delete(id);
     const stuck = new Map<string, Stuck[]>();
     for (const [sessionId, list] of quiet) {
       const sessionShells = shells.get(sessionId) ?? [];
+      const last = this.beside.get(sessionId);
+      const looks = new Map<string, CpuLook>();
+      const working = new Set<BackgroundShell>();
+      for (const sh of sessionShells) {
+        const id = sh.taskId ?? String(sh.processes?.[0]?.pid);
+        const look = cpuLook(sh);
+        looks.set(id, look);
+        const before = last?.get(id);
+        if (before && worked(before, look)) working.add(sh);
+      }
+      this.beside.set(sessionId, looks);
       for (const { thread, task, minutes } of list) {
         const k = key(thread.threadId, task.id);
         // Another shell's landing still within its time: this job may only
@@ -338,9 +396,15 @@ export class StuckJobs {
             if (now < deadline) continue;
           }
           const before = this.cpu.get(k);
-          this.cpu.set(k, shell.cpuSeconds);
+          const look = cpuLook(shell);
+          this.cpu.set(k, look);
           // Two looks are needed to see how much CPU it's using.
-          if (before === undefined || shell.cpuSeconds - before >= IDLE_CPU_SECONDS) continue;
+          if (before === undefined || worked(before, look)) continue;
+          if (onlySleeps(shell) && [...working].some((sh) => sh !== shell)) {
+            const since = this.lineSince.get(k) ?? now;
+            this.lineSince.set(k, since);
+            if (now < since + LAND_WAIT_MS) continue;
+          }
           commands = shell.commands;
         }
         const l = stuck.get(thread.threadId) ?? [];
@@ -451,7 +515,9 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
         const cli = procs.find((p) => isCliFor(p.command, sessionId));
         if (!cli) continue;
         // The Bash tool's shells source a snapshot of the login shell first.
-        roots.set(sessionId, (kids.get(cli.pid) ?? []).filter((p) => p.command.includes('/shell-snapshots/snapshot-')));
+        // One that ends in a script becomes it (zsh execs its last command),
+        // so a shell straight under the CLI without the snapshot counts too.
+        roots.set(sessionId, (kids.get(cli.pid) ?? []).filter((p) => p.command.includes('/shell-snapshots/snapshot-') || SHELL_NAMES.has(commandName(p.command))));
       }
       const pids = [...roots.values()].flat().map((p) => p.pid);
       // lsof exits 1 when some pid has gone; what it printed still counts.
@@ -466,7 +532,7 @@ function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)
               taskId: name?.endsWith('.output') ? path.basename(name, '.output') : undefined,
               cpuSeconds: tree.reduce((sum, p) => sum + p.cpuSeconds, 0),
               commands: tree.map((p) => commandName(p.command)),
-              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000 })),
+              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000, pid: p.pid, cpuSeconds: p.cpuSeconds })),
             };
           }),
         );
