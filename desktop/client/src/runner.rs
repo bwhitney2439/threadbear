@@ -54,6 +54,12 @@ pub fn timeout_for(method: &str, params: &Value) -> Duration {
         "actions.run" => Duration::from_secs(11 * 60),
         // claude setup-token waits on Mike in the browser, 10 minutes at most.
         "cloudTokens.make" => Duration::from_secs(11 * 60),
+        // Fly makes the app and its key, and the backend may first need a
+        // key of its own set, a minute or two each (cloud-runner.ts).
+        "cloudRunner.create" => Duration::from_secs(6 * 60),
+        // Run here first has Cloud promise it won't start the thread too,
+        // which takes a minute or two when it has to wake (cloud-start.md).
+        "threads.cloudStart" => Duration::from_secs(4 * 60),
         // A slow parse of "when" on the pool's CLI, a Convex CLI's first key.
         "threads.hibernateWhen" | "panels.convexDeployments" | "panels.convexKey" => {
             Duration::from_secs(150)
@@ -188,18 +194,17 @@ impl RpcError {
         matches!(self.code, NOT_CONNECTED | CLOSED | TIMED_OUT)
     }
 
-    /// It may have gone through all the same: the connection closed with it
-    /// on its way, no answer came in time, or this Mac's runner says so of
-    /// Convex, on a send to another runner (`data.mayHaveArrived`).
-    pub fn may_have_arrived(&self) -> bool {
-        matches!(self.code, CLOSED | TIMED_OUT) || self.unconfirmed_by_convex()
-    }
-
-    /// This Mac's runner passed it to Convex and heard nothing back.
-    pub fn unconfirmed_by_convex(&self) -> bool {
+    /// This Mac's runner handed it to Convex for another runner and never
+    /// heard whether it was taken (`data.mayHaveArrived`, relay.ts).
+    pub fn is_unconfirmed_by_convex(&self) -> bool {
         self.data
             .as_ref()
             .is_some_and(|d| d["mayHaveArrived"] == true)
+    }
+
+    /// It may have gone through all the same, so it isn't a no.
+    pub fn may_have_arrived(&self) -> bool {
+        matches!(self.code, CLOSED | TIMED_OUT) || self.is_unconfirmed_by_convex()
     }
 
     /// A send (or `threads.update`) the restarting runner refused before
@@ -1255,20 +1260,25 @@ mod tests {
     }
 
     #[test]
-    fn what_may_have_arrived() {
+    fn a_send_nobody_confirmed_may_have_arrived() {
         let e = |code, data: Option<Value>| RpcError {
             code,
             message: "x".into(),
             data,
         };
-        assert!(e(TIMED_OUT, None).may_have_arrived());
-        assert!(e(CLOSED, None).may_have_arrived());
-        assert!(!e(NOT_CONNECTED, None).may_have_arrived());
-        // Another runner's thread: Convex never confirmed it (22 Dec 2026,
-        // a message the other Mac had already taken, said not to have gone).
-        let unconfirmed = e(-32000, Some(json!({ "mayHaveArrived": true })));
-        assert!(unconfirmed.may_have_arrived() && unconfirmed.unconfirmed_by_convex());
-        assert!(!e(-32000, None).may_have_arrived());
-        assert!(!e(-32000, Some(json!({ "other": 1 }))).may_have_arrived());
+        let unconfirmed = e(-32000, Some(serde_json::json!({ "mayHaveArrived": true })));
+        assert!(unconfirmed.is_unconfirmed_by_convex() && unconfirmed.may_have_arrived());
+        for code in [CLOSED, TIMED_OUT] {
+            assert!(e(code, None).may_have_arrived());
+            assert!(!e(code, None).is_unconfirmed_by_convex());
+        }
+        for no in [
+            e(NOT_CONNECTED, None),
+            e(-32000, None),
+            e(-32000, Some(serde_json::json!({ "mayHaveArrived": false }))),
+            e(-32000, Some(serde_json::json!("mayHaveArrived"))),
+        ] {
+            assert!(!no.may_have_arrived());
+        }
     }
 }
