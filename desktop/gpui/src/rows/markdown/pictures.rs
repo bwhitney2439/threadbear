@@ -2,8 +2,7 @@
 // several on back-to-back lines (Markdown makes those one paragraph). Each
 // is drawn full width, one under the other. The kit still handles pictures
 // among words and pictures wrapped in a link, at the height of a line.
-// Another Mac's are asked of its runner, with a box saying where each has got
-// until it comes (remote_pictures.rs).
+// Another Mac's are asked of its runner, a tile holding each one's place.
 use crate::remote_pictures::{self, ReplyPictures};
 use crate::style::{self, px};
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
@@ -14,13 +13,13 @@ use markdown::mdast::Node;
 use threadbear_core::reducer::ImageRef;
 
 pub(crate) struct Pictures {
-    /// How to ask for them, in another Mac's reply; None in this Mac's.
+    /// How to ask for another Mac's; None when the files are this Mac's.
     pub(crate) theirs: Option<ReplyPictures>,
 }
 
 #[derive(Clone)]
 struct Picture {
-    /// The file, or another Mac's place for it (`ReplyPictures::place`).
+    /// The file here, or what asks for another Mac's (`ReplyPictures::path`).
     path: String,
     offset: usize,
 }
@@ -48,7 +47,7 @@ impl MarkdownPlugin for Pictures {
             match child {
                 Node::Image(image) => {
                     let path = match &self.theirs {
-                        Some(theirs) => theirs.place(&image.url)?,
+                        Some(theirs) => theirs.path(&image.url)?,
                         None => super::picture_path(&image.url)
                             .filter(|path| super::is_picture_file(path))?
                             .to_string_lossy()
@@ -83,38 +82,23 @@ impl MarkdownPlugin for Pictures {
             return div();
         };
         div().children(pictures.iter().filter_map(|picture| match &self.theirs {
-            Some(theirs) => Some(asked(picture, theirs, cx)),
-            None => here(picture, window, cx),
+            Some(theirs) => Some(from_other_mac(picture, theirs, cx)),
+            None => from_here(picture, window, cx),
         }))
     }
 }
 
-/// One of this Mac's.
-fn here(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
-    // Use the same budgeted decode as other reply pictures. Let the
-    // frame set the height from the available width: the image element
-    // alone reserves its full height even when its parent is narrower.
-    let ImageSource::Custom(load) = super::file_picture(&picture.path) else {
-        return None;
-    };
-    let Some(Ok(image)) = load(window, cx) else {
-        return None;
-    };
-    Some(framed(picture, image, None, cx))
-}
-
-/// One of another Mac's: the picture once it has come, till then a box saying
-/// where it's got. One that couldn't be got says why on hover, and a click
-/// asks again.
-fn asked(picture: &Picture, theirs: &ReplyPictures, cx: &mut App) -> Div {
-    let got = remote_pictures::shown_or_asked(&theirs.runner, &picture.path, &theirs.client, cx);
+/// Another Mac's picture, or till it's here a tile saying where it has got.
+/// One that couldn't be got says why on hover, and a click asks again.
+fn from_other_mac(picture: &Picture, theirs: &ReplyPictures, cx: &mut App) -> Div {
+    let got = theirs.picture(&picture.path, cx);
     let words = remote_pictures::words(&got, &theirs.runner_name).unwrap_or_default();
     let why = match got {
         remote_pictures::Picture::Ready(image) => {
             return framed(picture, image, Some(&theirs.runner), cx)
         }
         remote_pictures::Picture::Failed(why) => Some(why),
-        _ => None,
+        remote_pictures::Picture::Loading | remote_pictures::Picture::Truncated => None,
     };
     let tile = div()
         .id(("reply-picture", picture.offset))
@@ -126,9 +110,9 @@ fn asked(picture: &Picture, theirs: &ReplyPictures, cx: &mut App) -> Div {
         .justify_center()
         .rounded(px(8.))
         .bg(style::code_background(cx))
-        .border(gpui_kit::px(0.5))
+        .border_1()
         .border_color(style::card_border(cx))
-        .text_size(px(style::size::WORK - 1.))
+        .text_size(px(style::size::SMALL))
         .text_color(style::faint_text(cx))
         .child(div().min_w_0().truncate().child(words));
     let row = div().py(px(4.));
@@ -147,6 +131,20 @@ fn asked(picture: &Picture, theirs: &ReplyPictures, cx: &mut App) -> Div {
     )
 }
 
+/// A picture on this Mac.
+fn from_here(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
+    // Use the same budgeted decode as other reply pictures. Let the
+    // frame set the height from the available width: the image element
+    // alone reserves its full height even when its parent is narrower.
+    let ImageSource::Custom(load) = super::file_picture(&picture.path) else {
+        return None;
+    };
+    let Some(Ok(image)) = load(window, cx) else {
+        return None;
+    };
+    Some(framed(picture, image, None, cx))
+}
+
 /// A picture at its natural width (or the reply's, if narrower), framed,
 /// opening in the viewer on click. `runner` is the other Mac it's from.
 fn framed(
@@ -160,7 +158,7 @@ fn framed(
     let height = size.height.0 as f32;
     let path = picture.path.clone();
     let name = threadbear_core::highlights::last_component(&path).to_owned();
-    // Copy reads the file, so only one here has it on its menu.
+    // The right-click menu's Copy reads the file, so only for one here.
     let pressed = runner.is_none().then(|| path.clone());
     let runner = runner.map(str::to_owned);
     let place = crate::viewer::Place::default();
@@ -190,10 +188,10 @@ fn framed(
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         let picture = ImageRef::new(&path, "");
-        let runner = runner.clone();
-        let places = places.clone();
+        let (places, runner) = (places.clone(), runner.clone());
         window.defer(cx, move |window, cx| {
-            crate::viewer::open_from_tile(&[picture], 0, &places, runner.as_deref(), window, cx)
+            let runner = runner.as_deref();
+            crate::viewer::open_from_tile(&[picture], 0, &places, runner, window, cx)
         });
     });
     div().py(px(4.)).child(

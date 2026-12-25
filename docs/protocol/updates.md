@@ -770,10 +770,9 @@ its output file under `/tmp/claude-<uid>/<project>/<session>/tasks/` (a
 sub-agent's links to its transcript) was made more than 30 minutes ago
 and hasn't been written for 30 minutes, and, for a shell, it and
 everything under it used under 2 seconds of CPU between two looks. That
-is counted process by process, never from the total: a process that ends
-takes its CPU out of the total, so a test run with a process per file
-seemed to do nothing (23 Dec). One that had used 2 seconds or more at the
-last look and has ended since also counts as work. The
+is counted process by process, not from the total, which drops as each
+process ends (a test run has one per file); what those that ended had
+used counts too. The
 shells are found under the thread's CLI (the process whose arguments
 carry `--resume=<session>` or `--session-id=<session>`) and matched to
 their jobs by the output file on their stdout. Monitors are left alone;

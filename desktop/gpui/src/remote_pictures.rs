@@ -12,9 +12,7 @@
 // runner gives a message the pictures pasted into it that Mac put up
 // (backend API 87, runner/src/relay.ts), and answers `files.read` for one
 // from the backend's file storage; a picture that never went up has a
-// `threadbear-relay:` path and says why when asked. A picture in a reply there
-// has a place of its own too (`ReplyPictures`), found in what that Mac puts up
-// for the phone (22 Dec 2026: only its words showed here). Tools' pictures still
+// `threadbear-relay:` path and says why when asked. Tools' pictures still
 // stay on that Mac: "Files on another runner are kept there for now." A
 // message sent from here draws its pictures from this runner's inbox, which
 // the runner answers for too, until that Mac shows the message.
@@ -87,17 +85,6 @@ pub(crate) fn picture(
     cx: &mut App,
 ) -> Picture {
     asked(runner, path, client, Some(redraw), cx)
-}
-
-/// `picture`, for a drawing with no view of its own to tell: the windows
-/// draw again when it comes.
-pub(crate) fn shown_or_asked(
-    runner: &str,
-    path: &str,
-    client: &Arc<Client>,
-    cx: &mut App,
-) -> Picture {
-    asked(runner, path, client, None, cx)
 }
 
 /// The picture as an `img` draws it, asked for as a tile asks: for the
@@ -240,63 +227,68 @@ pub(crate) fn retry(runner: &str, path: &str, cx: &mut App) {
     }
 }
 
-/// The pictures one reply on another Mac shows (`![chart](/a/chart.png)`),
-/// and how to ask for them.
+/// The pictures in one reply on another Mac (`![chart](/a/chart.png)`), and
+/// how to ask for them: that Mac puts each up for the phone, kept by the
+/// reply's row and the address as written. Ben Whitney's idea (24 Dec 2026:
+/// only its words showed here).
 #[derive(Clone)]
 pub(crate) struct ReplyPictures {
     pub(crate) runner: String,
     pub(crate) runner_name: String,
     pub(crate) client: Arc<Client>,
-    thread: String,
-    seq: u64,
+    /// `threadbear-relay:<thread>/<seq>/Reply `, which the address follows.
+    place: String,
 }
 
 impl ReplyPictures {
-    /// For the reply `item_id` of `thread`: the relay names each by its row
-    /// there, `relay-<seq>`. None for any other.
+    /// For the reply `item_id`, which the relay names by its row there,
+    /// `relay-<seq>`; None for any other.
     pub(crate) fn new(
         runner: &str,
         runner_name: String,
         client: Arc<Client>,
         thread: &str,
         item_id: &str,
-    ) -> Option<ReplyPictures> {
+    ) -> Option<Self> {
         Some(ReplyPictures {
             runner: runner.to_owned(),
             runner_name,
             client,
-            thread: thread.to_owned(),
-            seq: item_id.strip_prefix("relay-")?.parse().ok()?,
+            place: reply_place(thread, item_id)?,
         })
     }
 
-    /// Where to ask for the picture at `url`, if it's one that Mac puts up.
-    pub(crate) fn place(&self, url: &str) -> Option<String> {
-        reply_place(&self.thread, self.seq, url)
+    /// The path that asks for the picture at `url`, if that Mac puts it up.
+    /// It ends as the file does, so the viewer names it as the file.
+    pub(crate) fn path(&self, url: &str) -> Option<String> {
+        put_up(url).then(|| format!("{}{url}", self.place))
+    }
+
+    pub(crate) fn picture(&self, path: &str, cx: &mut App) -> Picture {
+        asked(&self.runner, path, &self.client, None, cx)
     }
 }
 
-/// Whether a reply's picture is one its Mac puts up: a file on it of a kind
-/// the phone shows (`localImagePath`, runner/src/share-images.ts). A web
-/// address never is, so it stays a link and nothing loads it.
+fn reply_place(thread: &str, item_id: &str) -> Option<String> {
+    let seq: u64 = item_id.strip_prefix("relay-")?.parse().ok()?;
+    Some(format!("threadbear-relay:{thread}/{seq}/Reply "))
+}
+
+/// Whether a reply's picture is one its Mac puts up: a file there, of a kind
+/// the phone shows (`localImagePath`, runner/src/share-images.ts). Never a web
+/// address, which stays a link nothing loads.
 pub(crate) fn put_up(url: &str) -> bool {
-    let file = url.starts_with('/') && !url.starts_with("//")
+    let is_file = (url.starts_with('/') && !url.starts_with("//"))
         || url.starts_with("~/")
         || url.starts_with("file:///")
         || threadbear_core::reducer::text::is_windows_path(url);
-    let lower = url.to_ascii_lowercase();
-    file && url.len() <= 4096
+    let name = url.to_ascii_lowercase();
+    is_file
+        && url.len() <= 4096
         && !url.contains(char::is_control)
         && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
             .iter()
-            .any(|kind| lower.ends_with(kind))
-}
-
-/// `threadbear-relay:<thread>/<seq>/Reply <address>`, which the runner looks
-/// up by the reply's row and the address as written (runner/src/relay.ts).
-/// It ends as the file does, so the viewer names it as the file.
-fn reply_place(thread: &str, seq: u64, url: &str) -> Option<String> {
-    put_up(url).then(|| format!("threadbear-relay:{thread}/{seq}/Reply {url}"))
+            .any(|kind| name.ends_with(kind))
 }
 
 /// What a tile with no picture says (`remoteWords`).
@@ -389,17 +381,16 @@ mod tests {
     use super::{not_up_yet, put_up, reply_place};
 
     #[test]
-    fn a_reply_picture_is_asked_for_by_its_reply_and_address() {
-        let place = reply_place("t1", 12, "/Users/b/my shots/map.png").unwrap();
+    fn a_replys_picture_is_asked_for_by_its_row_there() {
+        let place = reply_place("t1", "relay-12").unwrap();
+        assert_eq!(place, "threadbear-relay:t1/12/Reply ");
+        let path = format!("{place}/Users/b/my shots/map.png");
+        assert!(not_up_yet(&path), "never read as a file here");
         assert_eq!(
-            place,
-            "threadbear-relay:t1/12/Reply /Users/b/my shots/map.png"
-        );
-        assert!(not_up_yet(&place), "the viewer opens it as that Mac's");
-        assert_eq!(
-            threadbear_core::highlights::last_component(&place),
+            threadbear_core::highlights::last_component(&path),
             "map.png"
         );
+        assert_eq!(reply_place("t1", "msg_12"), None);
     }
 
     #[test]

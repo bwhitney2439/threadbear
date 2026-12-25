@@ -176,7 +176,7 @@ function waitDeadline(processes: ShellProcess[]): number | undefined {
   return out;
 }
 
-// What a shell had used at one look: its total, and each process's own.
+// What a shell had used at one look: its total, and each process's own by pid.
 type CpuLook = { total: number; byPid: Map<number, number> };
 
 function cpuLook(shell: BackgroundShell): CpuLook {
@@ -185,23 +185,25 @@ function cpuLook(shell: BackgroundShell): CpuLook {
   return { total: shell.cpuSeconds, byPid };
 }
 
-// Whether a shell did real work between two looks. Counted per process: a
-// finished one takes its CPU out of the total, so a test run with a process
-// per file could "use" less than nothing while it worked (23 Dec: a dozen
-// false alarms in a day). A process that had done real work and has ended
-// counts too, as the next may have only just started. A wait loop's sleeps
-// come and go as well, but use next to nothing.
+// Whether a shell did real work between two looks. Counted process by
+// process: one that ends takes its CPU out of the total, so a test run with
+// a process per file could seem to use less than nothing while it worked.
+// What those that ended had used is judged too, as the next may have only
+// just started, but by itself: added to the rest, a process would count both
+// when it came and when it went. A wait loop's sleeps come and go as well,
+// but use next to nothing.
 function worked(before: CpuLook, now: CpuLook): boolean {
   if (!before.byPid.size || !now.byPid.size) return now.total - before.total >= IDLE_CPU_SECONDS;
   let used = 0;
-  for (const [pid, cpu] of now.byPid) {
-    const had = before.byPid.get(pid) ?? 0;
-    // Less than it had: the pid was given to a new process.
-    used += cpu >= had ? cpu - had : cpu;
+  let ended = 0;
+  for (const [pid, had] of before.byPid) {
+    const cpu = now.byPid.get(pid);
+    // Less than it had: it ended, and the pid went to a new process.
+    if (cpu === undefined || cpu < had) ended += had;
+    if (cpu !== undefined) used += cpu < had ? cpu : cpu - had;
   }
-  if (used >= IDLE_CPU_SECONDS) return true;
-  for (const [pid, had] of before.byPid) if (had >= IDLE_CPU_SECONDS && !now.byPid.has(pid)) return true;
-  return false;
+  for (const [pid, cpu] of now.byPid) if (!before.byPid.has(pid)) used += cpu;
+  return used >= IDLE_CPU_SECONDS || ended >= IDLE_CPU_SECONDS;
 }
 
 const SHELL_NAMES = new Set(['zsh', 'bash', 'sh', 'dash']);

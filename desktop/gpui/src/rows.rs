@@ -916,24 +916,19 @@ impl ThreadPane {
             .plugin(crate::live_pages::Cards)
     }
 
-    /// How to ask for the pictures in the reply `item_id`, on another Mac's
-    /// thread; None on this Mac's, which draws its own files.
+    /// How to ask for the pictures in the reply `item_id` of another Mac's
+    /// thread. None for this Mac's, whose files are here.
     fn reply_pictures(
         &self,
         item_id: &str,
         cx: &App,
     ) -> Option<crate::remote_pictures::ReplyPictures> {
         let runner = self.summary.runner_id.as_deref()?;
-        let name = self
-            .composer
-            .read(cx)
-            .app
-            .upgrade()
-            .map(|app| app.read(cx).runner_name_of(runner))
-            .unwrap_or_default();
+        let app = self.composer.read(cx).app.upgrade();
         crate::remote_pictures::ReplyPictures::new(
             runner,
-            name,
+            app.map(|app| app.read(cx).runner_name_of(runner))
+                .unwrap_or_default(),
             self.client_handle(),
             &self.summary.id,
             item_id,
@@ -960,13 +955,11 @@ impl ThreadPane {
         } else {
             std::borrow::Cow::Borrowed(item.text.as_str())
         };
-        // Another Mac's reply draws the pictures that Mac puts up, asked of
-        // its runner (remote_pictures.rs).
+        // Another Mac's reply draws the pictures that Mac puts up.
         let theirs = self.reply_pictures(&item.item_id, cx);
-        let drawn = if theirs.is_some() {
-            markdown::pictures_drawn(&text, crate::remote_pictures::put_up)
-        } else {
-            markdown::pictures(&text, local)
+        let drawn = match &theirs {
+            Some(_) => markdown::pictures_if(&text, crate::remote_pictures::put_up),
+            None => markdown::pictures(&text, local),
         };
         let source = markdown::dead_file_links(&markdown::prepare(&drawn, &self.summary.id), local)
             .into_owned();
@@ -998,22 +991,19 @@ impl ThreadPane {
         };
         let text = self
             .linked_text(&doc, &row.id, cx)
-            .when(local, |text| {
-                text.plugin(markdown::pictures::Pictures { theirs: None })
-            })
-            .when_some(theirs, |text, theirs| {
-                let among_words = theirs.clone();
-                text.image_source(move |uri| match among_words.place(uri.as_ref()) {
-                    Some(place) => crate::remote_pictures::source(
-                        among_words.runner.clone(),
-                        place,
-                        among_words.client.clone(),
+            .when_some(theirs.clone(), |text, theirs| {
+                // Those among words, at the height of a line.
+                text.image_source(move |uri| match theirs.path(uri.as_ref()) {
+                    Some(path) => crate::remote_pictures::source(
+                        theirs.runner.clone(),
+                        path,
+                        theirs.client.clone(),
                     ),
                     None => markdown::picture_source(uri, false),
                 })
-                .plugin(markdown::pictures::Pictures {
-                    theirs: Some(theirs),
-                })
+            })
+            .when(local || theirs.is_some(), |text| {
+                text.plugin(markdown::pictures::Pictures { theirs })
             })
             .plugin(crate::task_pills::Pills {
                 row: row.id.clone(),

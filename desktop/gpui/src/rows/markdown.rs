@@ -147,17 +147,14 @@ pub(crate) fn starts_with_heading(text: &str) -> bool {
 /// fetched: what an agent writes can't make the app load an address by
 /// itself.
 pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
-    pictures_drawn(text, |url| {
+    pictures_if(text, |url| {
         local && picture_path(url).is_some_and(|path| is_picture_file(&path))
     })
 }
 
-/// `pictures`, keeping as pictures those `drawn` says yes to: another Mac's
-/// reply draws the ones that Mac puts up (`remote_pictures::put_up`).
-pub(crate) fn pictures_drawn(
-    text: &str,
-    drawn: impl Fn(&str) -> bool,
-) -> std::borrow::Cow<'_, str> {
+/// `pictures`, drawing those `drawn` says yes to: another Mac's reply draws
+/// the ones that Mac puts up (`remote_pictures::put_up`).
+pub(crate) fn pictures_if(text: &str, drawn: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     if !text.contains("![") {
         return Cow::Borrowed(text);
@@ -1161,7 +1158,7 @@ mod tests {
         // A reply there keeps the ones that Mac puts up, as written, and
         // still never a web one.
         assert_eq!(
-            super::pictures_drawn(
+            super::pictures_if(
                 "![map](/there/map.png)\n\n![web](https://x.y/c.png)",
                 crate::remote_pictures::put_up
             ),
