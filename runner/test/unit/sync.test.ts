@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import { patientConnects } from '../../src/network-cause.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, ARRIVING_RETRY_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, indexPartTimeoutMs, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import { CloudArrivals } from '../../src/cloud-arrivals.ts';
@@ -681,6 +683,30 @@ test('the poster keeps safe network cause codes and never retries a failed save'
     return true;
   });
   assert.equal(attempts, 1);
+});
+
+// 27 Dec 2026: "fetch failed (ETIMEDOUT, EHOSTUNREACH)" each time the runner's
+// loop was busy for longer than Node's wait on a first address (500 ms): the
+// good address was dropped for the next one, which this Mac had no route to.
+test('a connect outlasts a busy spell of the runner instead of dropping a good address', async () => {
+  patientConnects();
+  const server = net.createServer((s) => s.end());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as net.AddressInfo;
+    // The good address first, then one nothing listens on. Busy from just after the connect starts.
+    const lookup = ((_host: string, _opts: unknown, cb: (e: null, all: { address: string; family: number }[]) => void) => {
+      cb(null, [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
+      setImmediate(() => { const from = Date.now(); while (Date.now() - from < 700); });
+    }) as net.LookupFunction;
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect({ host: 'two-addresses.test', port, lookup, autoSelectFamily: true });
+      socket.on('connect', () => { socket.destroy(); resolve(); });
+      socket.on('error', reject);
+    });
+  } finally {
+    server.close();
+  }
 });
 
 test('the poster reports aggregate network codes, with bounded traversal and no arbitrary cause text', async () => {

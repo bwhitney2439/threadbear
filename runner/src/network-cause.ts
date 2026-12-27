@@ -1,3 +1,19 @@
+import net from 'node:net';
+
+// How long a connect waits on one address before it tries the host's next.
+// Node's own 500 ms is a timer on the runner's loop: a busy spell longer than
+// that dropped a good IPv4 connect for an IPv6 address this computer had no
+// route to, and every call to Convex in that spell failed with "fetch failed
+// (ETIMEDOUT, EHOSTUNREACH)" (27 Dec 2026). Longer than the spells the log
+// has, shorter than a post's own limit, so a truly dead first address still
+// leaves time for the next.
+export const CONNECT_ATTEMPT_MS = 10_000;
+
+/** Called once as the runner starts, before anything connects. */
+export function patientConnects(): void {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(CONNECT_ATTEMPT_MS);
+}
+
 // Fetch's useful error is usually in its cause, or in an AggregateError
 // from trying several addresses. Only codes go into the public message:
 // cause messages and addresses can contain private connection details.
