@@ -7,7 +7,7 @@ import net from 'node:net';
 // (ETIMEDOUT, EHOSTUNREACH)" (27 Dec 2026). Longer than the spells the log
 // has, shorter than a post's own limit, so a truly dead first address still
 // leaves time for the next.
-export const CONNECT_ATTEMPT_MS = 10_000;
+const CONNECT_ATTEMPT_MS = 10_000;
 
 /** Called once as the runner starts, before anything connects. */
 export function patientConnects(): void {
