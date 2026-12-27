@@ -17,7 +17,7 @@ import { cliEnv } from '../../src/adapters/claude/adapter.ts';
 import { AccountRegistry, discoverAccounts } from '../../src/accounts.ts';
 import type { Account } from '../../src/protocol.ts';
 import { FakeAccounts, makeHarness, tick } from '../helpers/fakes.ts';
-import { noFileWatches } from '../helpers/patience.ts';
+import { PATIENCE_MS, noFileWatches } from '../helpers/patience.ts';
 import { withholdPath } from '../../src/withhold.ts';
 
 useYearTokenHome({ home: folder() });
@@ -84,7 +84,13 @@ test('a token made for a login is news straight away, not at the next rescan', a
     const tmp = path.join(one, `${TOKEN_FILE}.123`);
     fs.writeFileSync(tmp, JSON.stringify({ token: TOKEN, madeAt: MADE }), { mode: 0o600 });
     fs.renameSync(tmp, path.join(one, TOKEN_FILE));
-    const list = await Promise.race([heard, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('not heard within 3 s')), 3000))]);
+    // "Straight away" is that no rescan is asked for: nothing here calls
+    // list() again, so only the watch can tell it. The limit is only for a
+    // watch that never does. At 3 s it failed a deploy on a Mac with a load
+    // of 21, where the event itself came seconds late (27 Dec).
+    let limit: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new Error('the watch never told of the token')), PATIENCE_MS)));
+    const list = await Promise.race([heard, late]).finally(() => clearTimeout(limit));
     assert.deepEqual(list.find((a) => a.id === 'claude-1')?.yearToken, { madeAt: MADE });
   } finally {
     probe?.close();
@@ -106,7 +112,7 @@ async function watchIsLive(dir: string): Promise<fs.FSWatcher> {
   const w = fs.watch(dir, { persistent: false }, (_event, file) => {
     if (String(file) === name) seen = true;
   });
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + PATIENCE_MS;
   for (let i = 0; !seen; i++) {
     if (Date.now() > deadline) throw new Error('the watch never heard its own probe file');
     fs.writeFileSync(path.join(dir, name), String(i));
