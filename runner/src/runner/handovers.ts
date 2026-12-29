@@ -144,6 +144,11 @@ export const handoversPart = {
     return this.threads.has(threadId);
   },
 
+  // Whether this draining runner had the thread and has let it go.
+  handedOn(this: Runner, threadId: string): boolean {
+    return this.draining?.gone.has(threadId) ?? false;
+  },
+
   recheckHandovers(this: Runner): void {
     this.queueHandoverCheck();
   },
@@ -345,11 +350,6 @@ export const handoversPart = {
   adopt(this: Runner, threadId: string, opts: { crashed?: boolean } = {}): ThreadSummary | undefined {
     const had = this.threads.get(threadId);
     if (had) return this.summary(had);
-    // A box takes in no thread but its own (box-mode.ts).
-    if (this.boxThread !== undefined && threadId !== this.boxThread) {
-      this.log.warn("box: won't take in a thread that isn't its own", { threadId });
-      return undefined;
-    }
     // A thread handed over while this runner is still connecting to the old
     // one comes before start: which worktrees are held is worked out first,
     // from every thread on disk, and before this one's record, if it can't

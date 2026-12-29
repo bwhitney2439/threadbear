@@ -20,8 +20,8 @@ restart of the app or the runner.
 
 What goes with it:
 
-- **The repo.** `{ origin, subfolder, baseBranch }`, read as for a
-  [virtual runner](../virtual-runners.md) (`repoOf`): an https address, or
+- **The repo.** `{ origin, subfolder, baseBranch }`, read by
+  `repoOf` (`runner/src/clone-repo.ts`): an https address, or
   GitHub's ssh form as its https one, never with credentials. Cloud uses its own
   copy in `~/work` or clones one, and starts on the base branch as origin has
   it, unless that copy has changes, commits or a thread of its own on another
@@ -39,7 +39,7 @@ What goes with it:
 
 | Step | Means | The card |
 |---|---|---|
-| `setup` | Cloud isn't set up | goes by `cloudRunner.state` |
+| `setup` | Cloud isn't set up | one line, by `cloudRunner.state`, with the way to the window that sets it up |
 | `starting` | it's ready, and the thread is being started there | a spinner |
 | `github` | Cloud can't fetch `repo` until it's signed in to GitHub. The code, once asked for, is `cloudRunner.state`'s `github` | the code, and a button that copies it and opens `url` |
 | `failed` | `message` says why | Try again, or run here |

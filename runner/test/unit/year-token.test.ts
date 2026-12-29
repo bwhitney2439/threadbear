@@ -84,13 +84,11 @@ test('a token made for a login is news straight away, not at the next rescan', a
     const tmp = path.join(one, `${TOKEN_FILE}.123`);
     fs.writeFileSync(tmp, JSON.stringify({ token: TOKEN, madeAt: MADE }), { mode: 0o600 });
     fs.renameSync(tmp, path.join(one, TOKEN_FILE));
-    // "Straight away" is that no rescan is asked for: nothing here calls
-    // list() again, so only the watch can tell it. The limit is only for a
-    // watch that never does. At 3 s it failed a deploy on a Mac with a load
-    // of 21, where the event itself came seconds late (27 Dec).
+    // Nothing here asks for a rescan, so only the watch can tell it, however
+    // long that takes on a busy Mac.
     let limit: NodeJS.Timeout | undefined;
-    const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new Error('the watch never told of the token')), PATIENCE_MS)));
-    const list = await Promise.race([heard, late]).finally(() => clearTimeout(limit));
+    const never = new Promise<never>((_, reject) => { limit = setTimeout(() => reject(new Error('the watch never told of the token')), PATIENCE_MS); });
+    const list = await Promise.race([heard, never]).finally(() => clearTimeout(limit));
     assert.deepEqual(list.find((a) => a.id === 'claude-1')?.yearToken, { madeAt: MADE });
   } finally {
     probe?.close();

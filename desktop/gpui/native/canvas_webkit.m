@@ -268,10 +268,16 @@ static NSString *const TBSubframeClientGuard =
 // locks down Clipboard API, execCommand('copy'/'cut'/'paste'), print, share, file pickers, WebRTC,
 // the video and audio encoders (MediaRecorder, WebCodecs; also off in the web view's settings), and
 // speech (spoken by the app's own process, outside the budget card_watch.rs holds).
+// `open` and `print` are replaced but not locked: a page whose script says `let open = false` at its
+// top doesn't run at all when the window has a locked property of that name, and showed Mike three
+// black mockups (25 Dec 2026). A page that deletes one is left with none, not WebKit's own, and
+// createWebViewWithConfiguration refuses new windows whatever a page calls.
+// web/src/card-page-guard.test.ts runs this.
 static NSString *const TBSubframePageGuard =
     @"(() => {"
      "  if (window.top === window) return;"
      "  const lock = (o, k, v) => { try { Object.defineProperty(o, k, { value: v, writable: false, configurable: false }); } catch (_) {} };"
+     "  const stand = (k, v) => { try { Object.defineProperty(window, k, { value: v, writable: true, configurable: true, enumerable: true }); } catch (_) {} };"
      "  const no = () => Promise.reject(new DOMException('Not allowed here', 'NotAllowedError'));"
      "  try { delete Navigator.prototype.clipboard; } catch (_) {}"
      "  try { Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined, configurable: false }); } catch (_) {}"
@@ -283,8 +289,8 @@ static NSString *const TBSubframePageGuard =
      "    if (key === 'copy' || key === 'cut' || key === 'paste') return false;"
      "    return apply(exec, this, arguments.length > 2 ? [name, showUI, value] : arguments.length > 1 ? [name, showUI] : [name]);"
      "  });"
-     "  lock(window, 'print', () => {});"
-     "  lock(window, 'open', () => null);"
+     "  stand('print', () => {});"
+     "  stand('open', () => null);"
      "  lock(Document.prototype, 'open', function () { return this; });"
      "  lock(Document.prototype, 'write', () => {});"
      "  lock(Document.prototype, 'writeln', () => {});"
@@ -491,13 +497,15 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-  if (self.plainScroll) {
-    [super scrollWheel:event];
-    return;
-  }
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+  // The review pane scrolls as a page does. Command or Control zooms what's
+  // under the pointer, from here as a live page would keep the event.
+  if (self.plainScroll && !zoomMod) {
+    [super scrollWheel:event];
+    return;
+  }
   // A plain wheel flick that starts over a live HTML card that scrolls the
   // way it turns scrolls that page; anywhere else it zooms the board. Command
   // or Control zooms wherever it is.
@@ -556,8 +564,8 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
         double x = pt.x;
         double y = self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y);
         NSString *js = [NSString stringWithFormat:
-            @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f});",
-            x, y, factor];
+            @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f,dy:%.2f});",
+            x, y, factor, dy];
         [self evaluateJavaScript:js completionHandler:nil];
       }
     }
@@ -594,7 +602,7 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 // Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
-// In the review pane (plain scrolling) it zooms the picture under the fingers
+// In the review pane (plain scrolling) it zooms the picture or live page under the fingers
 // (review-pane-host.tsx's `zoomAt`), as the page itself never hears a pinch.
 - (void)magnifyWithEvent:(NSEvent *)event {
   double mag = event.magnification;

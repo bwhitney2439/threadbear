@@ -59,6 +59,32 @@ impl TranscriptChange {
     }
 }
 
+/// A message that leaves the card up: the runner's own, or a schedule's or
+/// another thread's while the card asks about a project's `tasks`.
+fn leaves_card_open(origin: Option<&str>, text: &str, tasks: bool) -> bool {
+    let project_wake = origin == Some("schedule")
+        || (origin.is_none()
+            && (text.starts_with("[Sent by the agent in the thread ")
+                || text.starts_with("[Sent by the agent before moving to ")));
+    origin == Some("runner") || (tasks && project_wake)
+}
+
+fn asks_about_tasks(card: &AsksCard) -> bool {
+    card.asks.iter().any(|ask| ask.task_id.is_some())
+}
+
+/// What's come after a card (`TranscriptModel::after_card`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterCard {
+    /// Mike wrote to the thread with the card up, here or on the phone, or
+    /// once a later turn had ended: his reply to it.
+    Answered,
+    /// A later turn ended without him, so the card went and he never replied.
+    Replaced,
+    /// Neither yet: it's still up, or what closed it is still running.
+    Waiting,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StreamKind {
     Assistant,
@@ -297,6 +323,62 @@ impl TranscriptModel {
         } else {
             None
         }
+    }
+
+    /// The card first asked at `source_seq`, open or not.
+    pub fn card_from(&self, source_seq: i64) -> Option<&AsksCard> {
+        match &self.item(&format!("ak:{source_seq}"))?.content {
+            RowContent::Asks(card) => Some(card),
+            _ => None,
+        }
+    }
+
+    /// What came after a card that's no longer open, by what first closed it.
+    /// When that was a schedule's or another thread's message, what Mike says
+    /// while its turn runs isn't about the card: it had gone by then.
+    pub fn after_card(&self, source_seq: i64) -> AfterCard {
+        let card = self.card_from(source_seq);
+        // A card carried on by later turns is as late as the last of them.
+        let seq = card.map_or(source_seq, |c| c.seq);
+        let tasks = card.is_some_and(asks_about_tasks);
+        let mut closed_by_other = false;
+        let mut after = AfterCard::Waiting;
+        for row in self.items.iter().filter(|row| row.seq > seq) {
+            match &row.content {
+                RowContent::User(message) if message.is_mike() => {
+                    if !closed_by_other {
+                        return AfterCard::Answered;
+                    }
+                }
+                RowContent::User(message) if after == AfterCard::Waiting => {
+                    closed_by_other |=
+                        !leaves_card_open(message.origin.as_deref(), &message.text, tasks);
+                }
+                RowContent::Footer(_) => {
+                    after = AfterCard::Replaced;
+                    closed_by_other = false;
+                }
+                _ => {}
+            }
+        }
+        after
+    }
+
+    /// Of the answers `typed` on a card that's gone and never sent, by ask,
+    /// those still wanted: none once Mike's replied to it, and never one to a
+    /// question that was settled as it went.
+    pub fn still_wanted(
+        &self,
+        source_seq: i64,
+        mut typed: BTreeMap<i64, AskNote>,
+    ) -> BTreeMap<i64, AskNote> {
+        if self.after_card(source_seq) == AfterCard::Answered {
+            return BTreeMap::new();
+        }
+        if let Some(card) = self.card_from(source_seq) {
+            typed.retain(|ask, _| !card.resolved.contains(ask));
+        }
+        typed
     }
 
     /// An item, shown or folded away in a closed group.
@@ -1032,13 +1114,14 @@ impl TranscriptModel {
                 reply,
             } => {
                 // Mike's reply answers the open card, so it goes, picked or not.
-                let project_wake = (origin.as_deref() == Some("schedule")
-                    || (origin.is_none() && (text.starts_with("[Sent by the agent in the thread ")
-                        || text.starts_with("[Sent by the agent before moving to "))))
-                    && self.open_asks_row.as_deref().and_then(|id| self.item(id)).is_some_and(|row| {
-                        matches!(&row.content, RowContent::Asks(card) if card.asks.iter().any(|ask| ask.task_id.is_some()))
+                let tasks = self
+                    .open_asks_row
+                    .as_deref()
+                    .and_then(|id| self.item(id))
+                    .is_some_and(|row| {
+                        matches!(&row.content, RowContent::Asks(card) if asks_about_tasks(card))
                     });
-                if origin.as_deref() != Some("runner") && !project_wake {
+                if !leaves_card_open(origin.as_deref(), text, tasks) {
                     self.close_open_asks();
                 }
                 let mut message = UserMessage {
@@ -3023,27 +3106,92 @@ impl TranscriptModel {
         }
         let row = found?;
         let i = *self.item_index.get(&row.id)?;
+        Some((row.id.clone(), self.folded_into(i)))
+    }
+
+    /// The group in the list that the row called `id` is part of, open or
+    /// not. None when it's shown as itself, or isn't among those held.
+    pub fn group_over(&self, id: &str) -> Option<String> {
+        let group = self.folded_into(*self.item_index.get(id)?)?;
+        self.index.contains_key(&group).then_some(group)
+    }
+
+    /// The group row item `i` is folded into, None when it's shown as itself.
+    fn folded_into(&self, i: usize) -> Option<String> {
         if let Some(turn) = self.done_turn(i as isize) {
             let folds = self.stretch_folds(turn.clone());
-            if self.stays_out(i, &folds) {
-                return Some((row.id.clone(), None));
-            }
-            return Some((
-                row.id.clone(),
-                turn.into_iter()
-                    .find(|&k| !self.stays_out(k, &folds) && !self.is_unshown(k))
-                    .map(|k| format!("g:{}", self.items[k].id)),
-            ));
+            let folded = self.folded_work(turn, &folds, self.trailing_card());
+            return folded.contains(&i).then(|| self.group_id(folded[0]));
         }
         let start = self.run_start(i as isize);
-        Some((
-            row.id.clone(),
-            if self.run_end(i as isize) - start > 1 {
-                Some(format!("g:{}", self.items[start].id))
-            } else {
-                None
-            },
-        ))
+        self.run_group(start, self.run_end(i as isize))
+    }
+
+    /// The row a group of work has, by its first item.
+    fn group_id(&self, first: usize) -> String {
+        format!("g:{}", self.items[first].id)
+    }
+
+    /// The items of a finished turn its line of work holds, for the rows
+    /// (`build_rows`) and for finding one (`folded_into`): not what stays
+    /// out, nor a card drawn at the end.
+    fn folded_work(
+        &self,
+        turn: Range<usize>,
+        folds: &StretchFolds,
+        trailing: Option<usize>,
+    ) -> Vec<usize> {
+        turn.filter(|&k| {
+            !self.stays_out(k, folds)
+                && !self.is_floating_card(k)
+                && Some(k) != trailing
+                && !self.is_unshown(k)
+        })
+        .collect()
+    }
+
+    /// The group a run of work in a turn still going has, from its first item
+    /// to one past its last, for both too. None when it's shown as itself: a
+    /// run of one, unless it's a summarized turn's one message, which folds
+    /// away as the summary is the reply.
+    fn run_group(&self, start: usize, end: usize) -> Option<String> {
+        let first = self.items.get(start)?;
+        let folds = end - start > 1 || matches!(first.content, RowContent::Assistant(_));
+        (self.is_work(first) && folds).then(|| self.group_id(start))
+    }
+
+    /// Whether the event at `seq` is among those held, and no edit has cut it.
+    pub fn holds(&self, seq: i64) -> bool {
+        self.events.binary_search_by_key(&seq, |e| e.seq).is_ok()
+            && !self.hidden.iter().any(|cut| cut.contains(&seq))
+    }
+
+    /// Where the event at `seq` is, for opening a thread at it: the row that
+    /// has it, or the last one before it that shows (an event with nothing
+    /// drawn for it, or one an edit replaced), and the group row it's folded
+    /// into, as `work_step` gives them. A tool's result is its call's row.
+    /// None with no rows, or when every row is after it.
+    pub fn row_at(&self, seq: i64) -> Option<(String, Option<String>)> {
+        let same = self
+            .events
+            .binary_search_by_key(&seq, |e| e.seq)
+            .ok()
+            .and_then(|i| match &self.events[i].payload {
+                EventPayload::ToolResult(result) => Some(format!("t:{}", result.item_id)),
+                EventPayload::EditDiff(diff) => Some(format!("t:{}", diff.item_id)),
+                EventPayload::AssistantText { item_id, .. } => Some(format!("a:{item_id}")),
+                EventPayload::Reasoning { item_id, .. } => Some(format!("r:{item_id}")),
+                _ => None,
+            })
+            .and_then(|id| self.item_index.get(&id).copied());
+        let from = same.or_else(|| self.items.iter().rposition(|row| row.seq <= seq))?;
+        (0..=from).rev().find_map(|i| {
+            let id = &self.items[i].id;
+            let group = self
+                .folded_into(i)
+                .filter(|g| !self.is_unshown(i) && self.index.contains_key(g));
+            (group.is_some() || self.index.contains_key(id)).then(|| (id.clone(), group))
+        })
     }
 
     /// The first row standing for item `item` or a later one.
@@ -3250,15 +3398,7 @@ impl TranscriptModel {
                 // Every row of a finished turn starts at its first item, so a
                 // change anywhere in it rebuilds it whole (run_start).
                 let folds = self.stretch_folds(turn.clone());
-                let folded: Vec<usize> = turn
-                    .clone()
-                    .filter(|&k| {
-                        !self.stays_out(k, &folds)
-                            && !self.is_floating_card(k)
-                            && Some(k) != trailing
-                            && !self.is_unshown(k)
-                    })
-                    .collect();
+                let folded = self.folded_work(turn.clone(), &folds, trailing);
                 // The line of work goes above the reply, even when the reply
                 // came first: a turn that only answered has its summary
                 // folded under it (reply_of).
@@ -3331,7 +3471,7 @@ impl TranscriptModel {
                     }
                     if Some(k) == group_at && !folded.is_empty() {
                         let lead = &self.items[folded[0]];
-                        let id = format!("g:{}", lead.id);
+                        let id = self.group_id(folded[0]);
                         let open = self.expanded.contains(&id);
                         let members: Vec<&Row> = folded.iter().map(|&f| &self.items[f]).collect();
                         let mut group = WorkGroup::from_members(&members, open, false);
@@ -3450,15 +3590,7 @@ impl TranscriptModel {
             }
             if self.is_work(item) {
                 let run_end = self.run_end(i as isize);
-                // A summarized turn's one message still folds away: the
-                // summary is the reply.
-                let folded_text = matches!(item.content, RowContent::Assistant(_));
-                if run_end - i == 1 && !folded_text {
-                    // A run of one is shown as itself.
-                    out.push(item.clone());
-                    starts.push(i);
-                } else {
-                    let id = format!("g:{}", item.id);
+                if let Some(id) = self.run_group(i, run_end) {
                     let open = self.expanded.contains(&id);
                     let live = run_end == self.items.len()
                         && self.open_turn.is_some()
@@ -3481,6 +3613,10 @@ impl TranscriptModel {
                             starts.push(k);
                         }
                     }
+                } else {
+                    // A run of one is shown as itself.
+                    out.push(item.clone());
+                    starts.push(i);
                 }
                 i = run_end;
             } else if matches!(&item.content, RowContent::Asks(card) if !card.is_open) {

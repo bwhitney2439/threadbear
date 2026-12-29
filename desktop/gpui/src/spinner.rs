@@ -29,12 +29,14 @@
 // `ArcLayer`). Asking the sidebar to draw to show it's still there didn't
 // work: GPUI passes an ask on only to a window it knows shows the view, and
 // can lose track of a cached one (Codex, 14 Nov).
+use crate::council_bears::Bears;
 use crate::style::{self, px};
 use gpui_kit::component::{Icon, Sizable, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -154,8 +156,7 @@ impl RenderOnce for TurningArc {
                         window.current_view(),
                         bounds,
                         window.content_mask(),
-                        color,
-                        sweep,
+                        Drawn::Arc { color, sweep },
                         at,
                         id,
                     );
@@ -229,6 +230,8 @@ thread_local! {
     static PLACED: RefCell<HashMap<WindowId, Vec<Placed>>> = RefCell::new(HashMap::new());
     /// Counts the frames layers draw: one ends as its layer's paint does.
     static FRAMES: Cell<u64> = const { Cell::new(0) };
+    /// How far in from the left the bar covers the panels (`cover_left`).
+    static COVER_LEFT: Cell<Pixels> = const { Cell::new(gpui_kit::px(0.)) };
     /// The frame each view last said it was drawing in, by window (the
     /// same sidebar can be in a window of its own).
     static DRAWN: RefCell<HashMap<(WindowId, EntityId), u64>> = RefCell::new(HashMap::new());
@@ -236,16 +239,48 @@ thread_local! {
     static SHOWN: RefCell<HashMap<(WindowId, EntityId), u64>> = RefCell::new(HashMap::new());
 }
 
-/// An arc as its view last drew it: where, clipped to what, in what colour
-/// (its row's opacity in it).
+/// What the layer draws each turn: an arc, in its row's colour and opacity,
+/// or a council's bears (council_bears.rs), which move as often.
+#[derive(Clone, Debug, PartialEq)]
+enum Drawn {
+    Arc { color: Hsla, sweep: f32 },
+    Bears(Rc<Bears>),
+}
+
+/// An arc or the bears as their view last drew them: where, clipped to what.
 #[derive(Clone, Debug, PartialEq)]
 struct Placed {
     view: EntityId,
     bounds: Bounds<Pixels>,
     mask: ContentMask<Pixels>,
-    color: Hsla,
-    sweep: f32,
+    what: Drawn,
     at: Place,
+}
+
+/// Draws a council's bears and keeps them moving: in the window's layer when
+/// `host`, a view hosting arcs (`hosting`), is drawing in this frame, so the
+/// thread isn't laid out again each turn, else by drawing the view they're in.
+pub(crate) fn place_bears(
+    host: Option<EntityId>,
+    bounds: Bounds<Pixels>,
+    bears: Rc<Bears>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if cx.reduce_motion() {
+        bears.paint(bounds, false, window);
+        return;
+    }
+    let id = window.window_handle().window_id();
+    let host = host
+        .filter(|view| LAYERED.with(|l| l.borrow().contains_key(&id)) && drawing_now(id, *view));
+    if let Some(view) = host {
+        let what = Drawn::Bears(bears);
+        place(view, bounds, window.content_mask(), what, Place::Hosted, id);
+    } else {
+        bears.paint(bounds, true, window);
+        next_frame(window, cx);
+    }
 }
 
 /// A view with layered arcs is drawing: it places the ones it still has as it
@@ -292,8 +327,7 @@ fn place(
     view: EntityId,
     bounds: Bounds<Pixels>,
     mask: ContentMask<Pixels>,
-    color: Hsla,
-    sweep: f32,
+    what: Drawn,
     at: Place,
     window: WindowId,
 ) {
@@ -302,8 +336,7 @@ fn place(
             view,
             bounds,
             mask,
-            color,
-            sweep,
+            what,
             at,
         })
     });
@@ -380,6 +413,17 @@ fn foot_shown(bottom: f32, y: f32) -> f32 {
     ((bottom - y) / FOOT_FADE).clamp(0., 1.)
 }
 
+/// The left bar is out over the panels this far in (left_bar.rs). The layer
+/// is over them all, so without this the rows' arcs turned on top of the bar.
+pub(crate) fn cover_left(width: Pixels) {
+    COVER_LEFT.set(width);
+}
+
+/// Whether the left bar is over an arc: any but the bar's own.
+fn under_bar(at: Place, left: Pixels, cover: Pixels) -> bool {
+    at != Place::App && left < cover
+}
+
 fn paint_layer(draw: bool, window: &mut Window, cx: &mut App) {
     let id = window.window_handle().window_id();
     let now = Instant::now();
@@ -414,7 +458,11 @@ fn paint_layer(draw: bool, window: &mut Window, cx: &mut App) {
         d.borrow_mut()
             .retain(|key, drew| *drew == frame || placed.contains(key))
     });
-    for arc in arcs.iter().filter(|_| draw) {
+    let cover = COVER_LEFT.get();
+    for arc in arcs
+        .iter()
+        .filter(|a| draw && !under_bar(a.at, a.bounds.left(), cover))
+    {
         let shown = match arc.at {
             Place::App | Place::Hosted => 1.,
             Place::Threads => foot_shown(
@@ -422,9 +470,11 @@ fn paint_layer(draw: bool, window: &mut Window, cx: &mut App) {
                 f32::from(arc.bounds.center().y),
             ),
         };
-        let color = arc.color.opacity(shown);
-        window.with_content_mask(Some(arc.mask), |window| {
-            paint_arc(arc.bounds, color, arc.sweep, turned(), window)
+        window.with_content_mask(Some(arc.mask), |window| match &arc.what {
+            Drawn::Arc { color, sweep } => {
+                paint_arc(arc.bounds, color.opacity(shown), *sweep, turned(), window)
+            }
+            Drawn::Bears(bears) => bears.paint(arc.bounds, true, window),
         });
     }
     FRAMES.set(frame + 1);
@@ -452,7 +502,8 @@ fn next_frame(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // By name: a glob would bring in GPUI's own `test` attribute in place of Rust's.
-    use super::{foot_shown, FOOT_FADE};
+    use super::{foot_shown, under_bar, Place, FOOT_FADE};
+    use gpui_kit::px;
 
     #[test]
     fn an_arc_fades_with_its_row_at_the_lists_foot() {
@@ -463,6 +514,14 @@ mod tests {
             0.,
             "at the very bottom: gone into the background"
         );
+    }
+
+    #[test]
+    fn the_left_bar_out_over_the_list_covers_its_arcs_but_not_its_own() {
+        assert!(under_bar(Place::Threads, px(30.), px(68.)));
+        assert!(!under_bar(Place::App, px(30.), px(68.)));
+        assert!(!under_bar(Place::Hosted, px(400.), px(68.)));
+        assert!(!under_bar(Place::Threads, px(30.), px(0.)), "bar away");
     }
 }
 

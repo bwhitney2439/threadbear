@@ -15,7 +15,7 @@ import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } fr
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { checkRunnerId, forbidden, isSeq, MAX_SEQ, ownerFenced, pageLimit, runnerAuth, sha256, withoutCredentials } from './lib';
-import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
+import { docBytes, isThreadId, mayTouch } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
@@ -296,6 +296,8 @@ export const remoteThread = query({
 // so a message it sends isn't marked as the phone's (phone.ts never sets it).
 // The modes a new thread can start on (runner/src/protocol.ts, PERMISSION_MODES).
 const PERMISSION_MODES = ['full', 'ask', 'auto', 'plan'] as const;
+// The ones an `update` can switch a thread to (runner/src/protocol.ts, REMOTE_ACCESS_MODES).
+const REMOTE_ACCESS_MODES = ['full', 'auto', 'ask'] as const;
 // The effort levels a thread update may set (runner/src/protocol.ts, EFFORT_LEVELS).
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 // press and slashCommands (API 68): a reply button and the slash command
@@ -448,6 +450,15 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       out = pick(a, ['approvalId', 'decision', 'message', 'answers', 'secret', 'sealed']);
       break;
     case 'update':
+      // Its access (API 187), the user's own pick in the app: alone, so
+      // nothing rides on it, and never an agent's.
+      if (a.permissionMode !== undefined) {
+        if (a.by !== undefined) throw bad("only the user changes the access of another machine's thread");
+        if (!REMOTE_ACCESS_MODES.includes(a.permissionMode as never)) throw bad(`permissionMode must be one of ${REMOTE_ACCESS_MODES.join(', ')}`);
+        if (Object.keys(a).some((k) => k !== 'permissionMode' && a[k] !== undefined)) throw bad('an update changes one thing');
+        out = { permissionMode: a.permissionMode };
+        break;
+      }
       // A login, model or effort change (API 77; effort from API 112): the
       // composer's pickers and the limit box's Continue now on, for a thread
       // on another runner. They go together, as one threads.update there,
@@ -590,8 +601,10 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       }
       break;
     case 'share':
-      if (a.access !== 'off' && a.access !== 'link') throw bad('access is "off" or "link"');
-      out = pick(a, ['access', 'newLink']);
+      if (a.pictures !== undefined && typeof a.pictures !== 'boolean') throw bad('pictures is true or false');
+      // Left out with `pictures`: only that changes (API 191).
+      if (a.access !== 'off' && a.access !== 'link' && (a.access !== undefined || a.pictures === undefined)) throw bad('access is "off" or "link"');
+      out = pick(a, ['access', 'newLink', 'pictures']);
       break;
     case 'press':
       if (typeof a.buttonId !== 'string' || !/^[a-z0-9]{8}$/.test(a.buttonId)) throw bad('no such button');
@@ -636,6 +649,13 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         if (typeof d.none !== 'boolean') throw bad('invalid review none');
         if (d.none) draft.none = true;
       }
+      // By question, API 189.
+      for (const by of ['noneFor', 'later'] as const) {
+        const names = d[by];
+        if (names === undefined) continue;
+        if (!Array.isArray(names) || names.length > 12 || names.some((q) => typeof q !== 'string' || q.length > 200)) throw bad('invalid review questions');
+        if (names.length) draft[by] = names;
+      }
       if (d.replyImages !== undefined) {
         if (!Array.isArray(d.replyImages) || d.replyImages.length > MAX_COMMAND_FILES || d.replyImages.some((i) => typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0 || i >= MAX_COMMAND_FILES)) {
           throw bad('invalid review reply images');
@@ -666,18 +686,10 @@ export const queueCommand = mutation({
     if (!runner) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
     if (threadId !== undefined) {
       const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
-      // A thread on a virtual runner has no row until its box writes one
-      // (it may be booting, or waiting for a cloud token): its box row says whose it is.
-      const owner = t?.runnerId ?? (await ctx.db.query('boxes').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique())?.runnerId;
-      if (owner === undefined) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
-      if (owner !== runnerId) throw forbidden("queue that: the thread isn't that runner's");
+      if (!t) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
+      if (t.runnerId !== runnerId) throw forbidden("queue that: the thread isn't that runner's");
     } else if (kind !== 'create' && kind !== 'call') {
       throw new ConvexError({ kind: 'badArgs', message: `a ${kind} needs a thread` });
-    }
-    // A box runs its one thread: a new one on a virtual runner is
-    // boxes:startThread's, and a follow-up's (naming its thread) has nowhere to go.
-    if (kind === 'create' && runner.box) {
-      throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
     }
     const images = kind === 'send' || kind === 'create' || kind === 'respondReview' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
     const checkedArgs = commandArgs(kind, args);
@@ -950,7 +962,7 @@ export const fileRequest = mutation({
     if (!isThreadId(threadId)) throw bad("that isn't a thread id");
     // Asked from one of its own threads, so the card and its answer are its own.
     const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
-    if (!t || !mayTouch(caller, t.runnerId, threadId)) throw forbidden("ask for that: the thread isn't this runner's");
+    if (!t || !mayTouch(caller, t.runnerId)) throw forbidden("ask for that: the thread isn't this runner's");
     if (await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first()) throw bad('that request id is taken');
     const now = Date.now();
     // Oldest first: what's past a week goes, and then the oldest until
@@ -961,8 +973,6 @@ export const fileRequest = mutation({
       const old = now - r.createdAt > REQUEST_KEEP_MS;
       if (!old && kept < REQUESTS_KEPT_MAX) break;
       if (!old && r.state === 'claimed') continue;
-      // A box makes room among its own thread's requests only.
-      if (!ownThreadOnly(caller, r.threadId)) continue;
       await ctx.db.delete(r._id);
       kept--;
     }
@@ -983,7 +993,7 @@ export const runnerRequest = query({
   handler: async (ctx, { key, requestId }) => {
     const caller = await runnerAuth(ctx, key, 'runnerRequest');
     const r = await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first();
-    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || !ownThreadOnly(caller, r.threadId)) return null;
+    if (!r || (!caller.owner && r.runnerId !== caller.runnerId)) return null;
     const { _id, _creationTime, requestState: _s, closeWhenHandedBack: _c, ...rest } = r;
     return { ...rest, docId: String(_id), runnerName: await runnerNameOf(ctx, r.runnerId) };
   },
@@ -1056,7 +1066,7 @@ export const closeRequest = mutation({
     // The asking runner's alone: the owner key files none, and doesn't close
     // one of a runner with a live key of its own (lib.ts ownerFenced; Mike's
     // no is decideRequest's).
-    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || !ownThreadOnly(caller, r.threadId) || (await ownerFenced(ctx, caller, r.runnerId))) throw new ConvexError({ kind: 'notFound', message: 'no such request' });
+    if (!r || (!caller.owner && r.runnerId !== caller.runnerId) || (await ownerFenced(ctx, caller, r.runnerId))) throw new ConvexError({ kind: 'notFound', message: 'no such request' });
     // If Start it won locally, give its confirmation time to reach the
     // claim mutation. Once the proof is too old, we can close an unused row.
     if (!afterConfirmation) await closePendingRequest(ctx, r);

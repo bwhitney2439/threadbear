@@ -197,6 +197,8 @@ data class PhoneThread(
     val needsYou: Boolean = false,
     val unread: Boolean = false,
     val preview: String = "",
+    /** The librarian's search words for it (backend API 74): "dentist" for a wisdom tooth appointment. */
+    val keywords: String? = null,
     val lastActivityAt: Instant,
     val snoozedUntil: Instant? = null,
     val snoozedUntilRestart: Boolean? = null,
@@ -251,6 +253,8 @@ data class PhoneThread(
     val effortInUse: String? = null,
     /** When the turn under way started (backend API 170). */
     val turnStartedAt: Instant? = null,
+    /** Where phone:search found the words in it (backend API 185). Only on that answer's rows. */
+    val hit: SearchHit? = null,
 ) {
     val id get() = threadId
     val isBusy get() = status == ThreadStatus.RUNNING || status == ThreadStatus.STARTING
@@ -327,6 +331,7 @@ data class PhoneThread(
             needsYou = o.needBool("needsYou"),
             unread = o.needBool("unread"),
             preview = o.needStr("preview"),
+            keywords = o.str("keywords"),
             lastActivityAt = o.needDate("lastActivityAt"),
             snoozedUntil = o.date("snoozedUntil"),
             snoozedUntilRestart = o.bool("snoozedUntilRestart"),
@@ -367,6 +372,7 @@ data class PhoneThread(
             effort = o.str("effort"),
             effortInUse = o.str("effortInUse"),
             turnStartedAt = o.date("turnStartedAt"),
+            hit = o.obj("hit")?.let(SearchHit::read),
         )
     }
 }
@@ -687,6 +693,8 @@ data class PhoneIdentity(val name: String, val expiresAt: Instant?, val apiVersi
 
 /** What the app relies on from the backend (BackendCompatibility). */
 object BackendApi {
+    /** From 188 the Live pages page (phone:livePages, phone:livePage). */
+    const val LIVE_PAGES = 188
     const val MESSAGE_PAGES = 2
     const val ASKS = 14
     const val SECRETS = 35
@@ -702,6 +710,10 @@ object BackendApi {
     const val NOTIFICATION_SETTING = 3
     /** From 16 phone:search looks through archived threads past the newest 100. */
     const val SEARCH = 16
+    /** From 74 phone:search takes `everywhere`: threads in any list, and by a word said in a message. */
+    const val SEARCH_EVERYWHERE = 74
+    /** From 185 phone:search takes `why`, and says which message had the words in. */
+    const val SEARCH_WHY = 185
     /** From 56 runners have an order (phone:setRunnerOrder). */
     const val RUNNER_ORDER = 56
     /** A message or new thread can carry photos (phone:imageUploadUrl). */

@@ -92,7 +92,7 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 | method | params | result |
 |---|---|---|
-| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
+| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview, pageProblems?: { option, shot, problem: 'blank' \| 'failed' \| 'undrawn', error? }[] }`; `pageProblems` names the pages whose still came out wrong, `shot` counting from 1 |
 | `reviews.get` | `{ threadId, reviewId }` | `{ review: DesignReview }`; `reviewId` may be the start of one (8 or more characters) that names only it, among every review the thread has |
 | `reviews.list` | `{ threadId }` | `{ reviews: DesignReview[] }` pending reviews only, oldest first |
 | `reviews.save` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview }` |
@@ -119,10 +119,20 @@ and scales it to fit. One that doesn't is laid out 1,024 wide in its still's
 shape. `show_options` tells the agent when a page hasn't, and refuses once,
 in words, a picture with a page of the same name beside it, as that's nearly
 always a screenshot of the page (at least 130 of December 2026's options
-were).
+were). On a Mac a page's still is the page as WebKit draws it a moment after
+it opens, with its scripts run and its fades finished, light or dark as the Mac is, and nothing
+loaded but its own files (`runner/src/page-stills.ts`). Quick Look, which runs no scripts,
+still draws one WebKit couldn't. The agent is told of a page that came out one
+flat colour (`blank`), threw an error (`failed`) or wasn't drawn with its
+scripts (`undrawn`). A runner that isn't on a Mac refuses once a page with
+nothing to see until its script runs, whose still would be blank (101 of the
+1,583 pages in reviews kept up to 25 Dec 2026 were). The agent writes what the
+page first shows into its HTML, or calls again as it was when only a script can
+draw it.
 The desktop's review pane runs a page live in the sealed live-pages runtime
 (since 7 Dec 2026): scripts on, no network or sibling files, dialogs, popups,
 external navigation or printing. Buttons, tabs, toggles and local state work.
+A page can name its own things `open` and `print`.
 The iPhone opens delivered HTML media full screen in its existing sealed
 live-pages sandbox. The website keeps snapshots: browser iframes cannot
 disable WebRTC as the native runtimes do, so scripts never run there. A video
@@ -320,7 +330,7 @@ reply-picture limit (10 MB) or in a format the phone
 doesn't take is shrunk to a JPEG first, and one that can't be sent at all
 comes with `preview: false`, so the phone says so rather than waiting.
 
-Backend API 106 adds the comparison board. Each shot can carry the agent's
+Backend API 106 adds the agent's marks, media and marking up. Each shot can carry the agent's
 `marks` (`[{ kind, box, note?, ink }]`, as on the shot, with `ink` filled
 in as `yellow` when the agent gave none) and `media`, an opaque source
 named like a still's, for a video (`video/mp4`, `video/quicktime`) or
@@ -350,9 +360,24 @@ a pending review is checked for that: a retry of an answer that already
 went through is the same answer (a quiet success), and any other answer
 to an answered review is refused as answered.
 
+A review with several questions gives each option its `question`, its
+`optionTitle` (its title alone; `title` has the question in front, for an app
+that doesn't group them) and `suggested`. Backend API 189 lets the phone
+answer each as the desktop's tray does: the answer's draft takes `noneFor`
+and `later`, lists of question names (None of these, Decide later), and the
+draft or response the phone reads has them too. The runner says
+`perQuestion: true` on a review only when it and its backend take them, and
+an app offers the two only then: without it every question needs a pick. A
+shot's own `note` comes on the shot, and an option with any such note has
+`ownNote`, its own words alone (empty with none); `note` still has them all
+together, for an app from before 189.
+
 The phone's Reviews sheet opens from the pending-review button or a
-`review:<id>` link. It shows reference and recommended options, each shot's
-still, multiple picks, none, per-option notes and a reply. A delivered HTML
+`review:<id>` link. It shows one option at a time, as the desktop's pane
+does: its shots one under the other with the agent's notes under each, and a
+strip of every option along the bottom, a question at a time. It shows
+reference and recommended options, multiple picks (one a question), and a
+reply. A delivered HTML
 file opens full screen with Interact, using the sealed iOS live-pages
 sandbox and Stop to dismiss. HTML, videos and sounds stay on the Mac before
 API 106 or over 10 MB; the phone labels unavailable media's stills (a shot's `kind` is `image`, `video`, `audio` or
@@ -546,7 +571,7 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
 | `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that), `turnedAway?: string` (on a turn "Not it, keep waiting" stopped: the `turnId` of the message turned away, hibernation.md) |
 | `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked) and optional `resolved: number[]` (rule asks settled by an Add or Skip or in Librarian: needs-you.md, "Rule asks", or asks Mike already settled in another thread: needs-you.md, "Asks settled elsewhere"). Outside any turn. The latest event for an `asksSeq` gives that card's ticks. Resolved indexes stay resolved for that card |
-| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `woke?: true` on a "Woke up …" with no message to the agent after it, `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `boxLost?: true` when a replacement cloud box had nothing to restore from its last machine, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `elsewhere?: true` on the note that an ask was ticked off the card because Mike settled it in another thread (needs-you.md, "Asks settled elsewhere"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"), `startedThreadId?: string` on the note that a follow-up was started in a new thread (`threads.carryOn`), naming that thread, which the note's pill opens (on the phones, the website and another Mac from API 167), `reply?` on the note a Codex thread gets when an email or direct message it waited for came in, as `user.message` has it, `turnedAway?: string` on the "Back to waiting" note, as `turn.completed` has it. Login, folder, saved-message, box-lost, outside, elsewhere, woke and started-thread notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them. The desktop draws a note as a pill (its kind's icon, a bold headline, quieter words after it) that opens into a box of facts, all read back from `text` (desktop/core note_view.rs); the runner reads the same from the words and sends it with the row as `noteCard`, so the phones and the website draw the same pill |
+| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `woke?: true` on a "Woke up …" with no message to the agent after it, `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `elsewhere?: true` on the note that an ask was ticked off the card because Mike settled it in another thread (needs-you.md, "Asks settled elsewhere"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"), `startedThreadId?: string` on the note that a follow-up was started in a new thread (`threads.carryOn`), naming that thread, which the note's pill opens (on the phones, the website and another Mac from API 167), `reply?` on the note a Codex thread gets when an email or direct message it waited for came in, as `user.message` has it, `turnedAway?: string` on the "Back to waiting" note, as `turn.completed` has it. Login, folder, saved-message, outside, elsewhere, woke and started-thread notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them. The desktop draws a note as a pill (its kind's icon, a bold headline, quieter words after it) that opens into a box of facts, all read back from `text` (desktop/core note_view.rs); the runner reads the same from the words and sends it with the row as `noteCard`, so the phones and the website draw the same pill |
 | `error` | `message` |
 | `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
 | `thread.rewound` | `fromSeq`, `toSeq`, `files: { undone: string[], failed: { path, reason }[], how: "checkpoint" \| "diffs" \| "none" }`. Mike edited the message at `fromSeq` (see Editing a message): every event from `fromSeq` to `toSeq` (inclusive, always this event's `seq` - 1) is gone from the conversation, and clients hide them. Outside any turn. The edited message comes next, as a `user.message` with `editOf: fromSeq` |

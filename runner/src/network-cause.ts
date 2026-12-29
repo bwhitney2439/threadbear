@@ -1,15 +1,15 @@
 import net from 'node:net';
 
-// How long a connect waits on one address before it tries the host's next.
-// Node's own 500 ms is a timer on the runner's loop: a busy spell longer than
-// that dropped a good IPv4 connect for an IPv6 address this computer had no
-// route to, and every call to Convex in that spell failed with "fetch failed
-// (ETIMEDOUT, EHOSTUNREACH)" (27 Dec 2026). Longer than the spells the log
-// has, shorter than a post's own limit, so a truly dead first address still
-// leaves time for the next.
+// How long a connect gives one of a host's addresses before trying the next.
+// Node's 500 ms is a timer on the runner's own loop, so a longer stall dropped
+// a good connect for an address the computer couldn't reach. Mike's copy has
+// 2 s, which leaves the shortest limits here (convex-keys.ts 3 s, net-probe.ts
+// and connectors.ts 5 s) time to try the next address. This copy keeps 10 s:
+// its MacBook's runner stalls for up to 7 s (27 Dec 2026), and its first
+// address is the good one.
 const CONNECT_ATTEMPT_MS = 10_000;
 
-/** Called once as the runner starts, before anything connects. */
+/** Once, as the runner starts, before anything connects. */
 export function patientConnects(): void {
   net.setDefaultAutoSelectFamilyAttemptTimeout(CONNECT_ATTEMPT_MS);
 }

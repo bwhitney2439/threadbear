@@ -45,7 +45,6 @@ const CURRENT_ASK_CARD = { no: 'These clients show the current mirrored card. Th
 
 export const DRAWN: Record<string, DrawRow> = {
   'task.receipt': { what: 'A task a reply names or changed, as a pill', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
-  'task.suggestion': { what: 'A task ready after a message', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'task.tasks': { what: 'Open tasks in the current thread', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'row.user': { what: "The user's message", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'UserBubble' } },
   'row.assistant': { what: "The agent's reply", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'MessageView' } },
@@ -67,7 +66,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'row.background': { what: 'Background jobs still going', ios: 'yes', android: 'yes', web: NOT_YET, sign: { ios: 'working', android: 'working' } },
   'row.gap': { what: '"6 min later" divider before a woken turn', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'wokeBy', android: 'wokeBy', web: 'gapLabel' } },
   'row.planCard': { what: 'Plan first card, waiting for approval', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'PlanCard', android: 'PlanCard', web: 'PlanCard' } },
-  'row.councilBar': { what: "A running council's stage bar, with Finish now and Stop", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'CouncilBarView', android: 'CouncilBar', web: 'CouncilStageBar' } },
+  'row.councilBar': { what: "A running council's bears behind the message box, and its stages with Finish now and Stop in the box", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'CouncilBarView', android: 'CouncilBar', web: 'CouncilStageBar' } },
   'row.labReview': { what: "Another lab's review of the turn", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'ReviewRow', android: 'ReviewRow', web: 'ReviewRow' } },
   'origin.phone': { what: 'Mark on a message sent from the phone', ios: 'yes', android: 'yes', web: { no: 'The website sends as the phone, so the mark would be on the user\'s own messages.' }, sign: { ios: 'PhoneMark', android: 'PhoneMark' } },
   'origin.runner': { what: "The runner's own message, as a quiet line", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'originText' } },

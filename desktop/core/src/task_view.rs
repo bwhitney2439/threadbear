@@ -540,20 +540,16 @@ pub fn when(task: &ProjectTask, sort: TaskSort, now_ms: i64) -> String {
         TaskSort::Due | TaskSort::DueReversed => task
             .due
             .as_deref()
-            .and_then(due_day)
+            .and_then(|due| say_due_day(due, &chrono::Local))
             .unwrap_or_else(|| since(added_ms(task))),
         _ => since(added_ms(task)),
     }
 }
 
-/// "2026-12-21" or a full ISO time as "21 Dec".
-fn due_day(due: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month: usize = due.get(5..7)?.parse().ok()?;
-    let day: u32 = due.get(8..10)?.parse().ok()?;
-    Some(format!("{day} {}", MONTHS.get(month.checked_sub(1)?)?))
+/// "2026-12-21", or the day a time falls on in `zone`, as "21 Dec".
+fn say_due_day<Tz: chrono::TimeZone>(due: &str, zone: &Tz) -> Option<String> {
+    let day = crate::task_badge::due_day(due, zone)?;
+    Some(day.format("%-d %b").to_string())
 }
 
 #[cfg(test)]
@@ -601,6 +597,34 @@ mod tests {
         assert_eq!(order(TaskSort::Changed), [2, 4, 3, 1]);
         assert_eq!(order(TaskSort::Priority), [2, 1, 4, 3], "none comes last");
         assert_eq!(order(TaskSort::Due), [4, 1, 3, 2], "undated after dated");
+    }
+
+    /// The orders the website runs too (shared/cases/task-table.json).
+    #[test]
+    fn every_order_matches_the_shared_cases() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../shared/cases/task-table.json"
+        );
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let read = |key: &str| file[key].clone();
+        let tasks: Vec<ProjectTask> = serde_json::from_value(read("tasks")).unwrap();
+        let asking: Vec<String> = serde_json::from_value(read("needsYou")).unwrap();
+        let projects: Vec<(String, String)> = serde_json::from_value(read("projects")).unwrap();
+        let mut all = with_status(&tasks);
+        for (task, standing) in &mut all {
+            standing.needs_you = asking.contains(&task.id);
+        }
+        let cases = file["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), TaskColumn::ALL.len() * 2);
+        for case in cases {
+            let name = &case["name"];
+            let sort: TaskSort = serde_json::from_value(case["sort"].clone()).unwrap();
+            let got = numbers(&lines(&all, &all, Show::default(), sort, &projects));
+            assert_eq!(json!(got), case["expect"], "{name}");
+            assert_eq!(json!(sort.menu()), case["menu"], "{name}");
+        }
     }
 
     #[test]
@@ -950,5 +974,10 @@ mod tests {
         assert_eq!(when(&tasks[2], TaskSort::Changed, now), "1h");
         assert_eq!(when(&tasks[1], TaskSort::Due, now), "21 Dec");
         assert_eq!(when(&tasks[2], TaskSort::Due, now), "2d");
+        let perth = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        assert_eq!(
+            say_due_day("2026-12-20T18:00:00Z", &perth).as_deref(),
+            Some("21 Dec")
+        );
     }
 }

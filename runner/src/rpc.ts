@@ -18,7 +18,7 @@ import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
 import { AUTH_VERSION, authProof, isNonce, isThreadId, newNonce, proofMatches, threadKey, type AuthChannel } from './rpc-auth.ts';
 import type { CallerGate } from './rpc-gate.ts';
-import { ForeignPeer, type PeerCaller, type PeerSocket } from './peer.ts';
+import { ForeignPeer, HANDING_OVER, LeavingPeer, type PeerCaller, type PeerSocket } from './peer.ts';
 import { cutSafely } from './safe-cut.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
@@ -122,6 +122,7 @@ export const THREAD_METHODS = new Set([
   'threads.commands',
   'threads.contextUsage',
   'threads.explain',
+  'threads.regenerateTitle',
   'threads.hibernateWhen',
   'threads.keepWaiting',
   'threads.removeHighlight',
@@ -200,8 +201,6 @@ export type RpcServerOptions = {
   // Other runners' threads, through the backend (relay.ts). Without it, or
   // for a thread it doesn't own, they're unknown here as before.
   relay?: RelayHandler;
-  // threads.create with a serviceId: a thread on a virtual runner (virtual-runners.ts).
-  virtualStart?: (params: Record<string, unknown>) => Promise<unknown>;
   // threads.create with `cloud`: the thread held here until it's on Cloud (cloud-starts.ts).
   cloudStart?: () => CloudStart;
   // Whether this runner knows of a move under way for another runner's
@@ -471,6 +470,9 @@ export class RpcServer {
           // Under another runner's thread (Daybreak finding 177): no use
           // trying again, so 4403, not 4503.
           if (e instanceof ForeignPeer) return this.dropConn(conn, 4403, "under another runner's thread");
+          // Under a thread this runner has just handed on: the new runner
+          // can place it, and peer.ts has logged it.
+          if (e instanceof LeavingPeer) return this.dropConn(conn, 4503, HANDING_OVER);
           this.opts.log.warn('could not tell which thread an RPC client is; closing it', { conn: conn.id, error: String(e) });
           this.dropConn(conn, 4503, 'could not tell which process connected');
         })
@@ -746,6 +748,9 @@ export class RpcServer {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
           if (drain) conn.drainLink = true;
           if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
+          // Only a kept turn's agent calls over this link, never the user, so
+          // it can't lift an email's hold or change another machine's thread.
+          if (drain && method === 'threads.update' && p.permissionMode !== undefined) return { ...p, byAgent: true };
         }
         if (['schedules.update', 'schedules.delete', 'schedules.run'].includes(method)) {
           const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
@@ -817,7 +822,7 @@ export class RpcServer {
   private dispatch(conn: Conn, method: string, p: Record<string, unknown>): unknown {
     const r = this.opts.runner;
     if (method === 'threads.create' || method === 'threads.send') {
-      const local = p.runnerId == null && p.serviceId === undefined && !p.notOwner && !p.startedBy && !p.origin && !p.sender;
+      const local = p.runnerId == null && !p.notOwner && !p.startedBy && !p.origin && !p.sender;
       if (p.fastOnce !== undefined && (!local || (p.fastOnce !== 'claude' && p.fastOnce !== 'codex'))) {
         throw bad('Send fast once needs a local message from the user and a supported provider.');
       }
@@ -836,7 +841,11 @@ export class RpcServer {
     // edit that would reach another is refused rather than passed on
     // (Daybreak 113). Only here on the primary: a draining runner answers
     // -32030 for one it let go, which the primary acts on.
-    if (tid !== undefined && SHOWN_ON_METHODS.has(method) && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
+    // An access change too: a thread that moved here since it was drawn would
+    // take a pick made for the other machine as one for here, which can lift
+    // an email's hold that the app never showed.
+    const mustBeShown = SHOWN_ON_METHODS.has(method) || (method === 'threads.update' && p.permissionMode !== undefined);
+    if (tid !== undefined && mustBeShown && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
     if (tid !== undefined && THREAD_METHODS.has(method) && !r.has(tid)) {
       // A send passed on from here (to a draining runner or another Mac) is
       // checked against its sender first: neither of those knows this
@@ -918,13 +927,7 @@ export class RpcServer {
         return remote.search(query, limit ?? 50).then((more) => ({ threads: mergeSummaries(local, more).slice(0, limit ?? 50) }));
       }
       case 'threads.create': {
-        if (p.cloud !== undefined && (p.cloud !== true || p.runnerId !== undefined || p.serviceId !== undefined || p.startedBy !== undefined)) throw bad('cloud: true goes without runnerId, serviceId and startedBy');
-        // On a virtual runner (docs/protocol/keys.md, Virtual runners, "Starting from the Mac").
-        if (p.serviceId !== undefined) {
-          if (typeof p.serviceId !== 'string' || !p.serviceId) throw bad('serviceId must be a virtual runner\'s id');
-          if (!this.opts.virtualStart) throw bad("This runner can't start threads on a virtual runner.");
-          return this.opts.virtualStart(p);
-        }
+        if (p.cloud !== undefined && (p.cloud !== true || p.runnerId !== undefined || p.startedBy !== undefined)) throw bad('cloud: true goes without runnerId and startedBy');
         // On Cloud (docs/protocol/cloud-start.md): made here as any other, and held.
         let cloudStart: CloudStart | undefined;
         if (p.cloud !== undefined) {
@@ -1010,7 +1013,7 @@ export class RpcServer {
       case 'reviews.list':
         return r.listReviews(reqString(p, 'threadId'));
       case 'reviews.create':
-        return r.createReview(reqString(p, 'threadId'), p as Parameters<Runner['createReview']>[1]);
+        return r.createDrawnReview(reqString(p, 'threadId'), p as Parameters<Runner['createReview']>[1]);
       case 'reviews.get':
         return r.getReview(reqString(p, 'threadId'), reqString(p, 'reviewId'));
       case 'reviews.save':
@@ -1134,6 +1137,8 @@ export class RpcServer {
         return r.markSeen(reqString(p, 'threadId'), reqNumber(p, 'seq'));
       case 'threads.highlights':
         return r.highlights(reqString(p, 'threadId'));
+      case 'threads.regenerateTitle':
+        return r.regenerateTitle(reqString(p, 'threadId'));
       case 'threads.explain': {
         const selection = reqString(p, 'selection');
         if (!selection.trim()) throw bad('selection is empty');
@@ -1169,10 +1174,12 @@ export class RpcServer {
       case 'threads.showPanel':
         return r.showPanel(reqString(p, 'threadId'), { panel: reqString(p, 'panel'), ...(p.reload === true ? { reload: true } : {}) }).then(result => ({ available: true, ...result }));
       case 'threads.share': {
-        const access = reqString(p, 'access');
-        if (access !== 'off' && access !== 'link') throw bad('access is "off" or "link"');
+        // Left out with `pictures`: only that changes.
+        const access = p.access === undefined && typeof p.pictures === 'boolean' ? undefined : reqString(p, 'access');
+        if (access !== undefined && access !== 'off' && access !== 'link') throw bad('access is "off" or "link"');
         if (p.newLink !== undefined && typeof p.newLink !== 'boolean') throw bad('newLink must be a boolean');
-        return r.share(reqString(p, 'threadId'), { access: access as ShareAccess, ...(p.newLink ? { newLink: true } : {}) });
+        if (p.pictures !== undefined && typeof p.pictures !== 'boolean') throw bad('pictures must be a boolean');
+        return r.share(reqString(p, 'threadId'), { ...(access === undefined ? {} : { access: access as ShareAccess }), ...(p.newLink ? { newLink: true } : {}), ...(p.pictures === undefined ? {} : { pictures: p.pictures }) });
       }
       // The Done card's "Start it in a new thread" (connection.md): a thread
       // another runner has is passed on above; a draining runner's is refused
@@ -1397,7 +1404,7 @@ export class RpcServer {
           return this.opts.relay.logins(reqString(p, 'runnerId'));
         }
         const methods = this.opts.methods;
-        if (methods && Object.hasOwn(methods, method)) return methods[method](p, { user: conn.caller === undefined && conn.owner === true && !conn.ownJob });
+        if (methods && Object.hasOwn(methods, method)) return methods[method](p, { user: conn.caller === undefined && conn.owner === true && !conn.ownJob, conn: conn.id });
         throw new RpcError(ErrorCode.methodNotFound, `Unknown method ${method}`);
       }
     }

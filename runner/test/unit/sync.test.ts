@@ -1,5 +1,6 @@
 // The Convex mirror (src/sync.ts) against a fake deployment: what it
 // writes, when it coalesces, and how it carries on when Convex is away.
+import { matchAnswers, wireAnswers } from '../../src/runner/messages.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,7 +8,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { patientConnects } from '../../src/network-cause.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, ARRIVING_RETRY_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, indexPartTimeoutMs, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, SHARE_PICTURES_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, ARRIVING_RETRY_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, indexPartTimeoutMs, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import { CloudArrivals } from '../../src/cloud-arrivals.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
@@ -20,7 +21,7 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { COUNCIL_BAR_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { COUNCIL_BAR_API_VERSION, COUNCIL_POSE_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
 import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
@@ -248,12 +249,15 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.ok(!('waitingForNetwork' in forBackend(offline, NETWORK_WAIT_API_VERSION - 1, now)));
   assert.equal(forBackend(offline, NETWORK_WAIT_API_VERSION, now), offline);
   // A running council's stage bar (API 157), and none on an archived thread.
-  const bar = { stage: 'alone' as const, startedAt: '2026-11-03T03:50:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', active: true as const }] };
+  const bar = { stage: 'alone' as const, startedAt: '2026-11-03T03:50:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', pose: 'writing' as const, active: true as const }] };
   const councilDoc = toThreadDoc({ ...base, council: bar }, 'r', now);
   assert.deepEqual(councilDoc.council, bar);
   assert.ok(!('council' in toThreadDoc({ ...base, council: bar, archivedAt: '2026-11-03T03:59:00.000Z' }, 'r', now)));
   assert.ok(!('council' in forBackend(councilDoc, COUNCIL_BAR_API_VERSION - 1, now)));
-  assert.equal(forBackend(councilDoc, COUNCIL_BAR_API_VERSION, now), councilDoc);
+  // Its bears' poses only from API 186: an older validator would refuse the row.
+  const noPoses = forBackend(councilDoc, COUNCIL_POSE_API_VERSION - 1, now).council;
+  assert.deepEqual(noPoses, { ...bar, models: bar.models.map(({ pose: _pose, ...m }) => m) });
+  assert.equal(forBackend(councilDoc, COUNCIL_POSE_API_VERSION, now), councilDoc);
   // Whose reply woke it, while another Mac may put its wait back (API 173).
   const woken = toThreadDoc({ ...base, keepWaiting: { id: 'm1', from: 'Priya', app: 'Slack' } }, 'r', now);
   assert.deepEqual(woken.keepWaiting, { id: 'm1', from: 'Priya', app: 'Slack' });
@@ -685,26 +689,29 @@ test('the poster keeps safe network cause codes and never retries a failed save'
   assert.equal(attempts, 1);
 });
 
-// 27 Dec 2026: "fetch failed (ETIMEDOUT, EHOSTUNREACH)" each time the runner's
-// loop was busy for longer than Node's wait on a first address (500 ms): the
-// good address was dropped for the next one, which this Mac had no route to.
-test('a connect outlasts a busy spell of the runner instead of dropping a good address', async () => {
-  patientConnects();
+// Ben Whitney's Mac, 27 Dec 2026: Node gives a host's first address 500 ms, on
+// a timer in the runner's own loop, so a longer stall dropped a good connect
+// for an address the computer couldn't reach. The stall has to start in the
+// same step as the connect: a loopback one is through by the next.
+test("a stalled runner doesn't drop a good address for one it can't reach", async () => {
+  const before = net.getDefaultAutoSelectFamilyAttemptTimeout();
   const server = net.createServer((s) => s.end());
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as net.AddressInfo;
+  const lookup = ((_host: string, _opts: unknown, cb: (e: null, all: { address: string; family: number }[]) => void) => {
+    cb(null, [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
+    const from = Date.now();
+    while (Date.now() - from < 700);
+  }) as net.LookupFunction;
   try {
-    const { port } = server.address() as net.AddressInfo;
-    // The good address first, then one nothing listens on. Busy from just after the connect starts.
-    const lookup = ((_host: string, _opts: unknown, cb: (e: null, all: { address: string; family: number }[]) => void) => {
-      cb(null, [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
-      setImmediate(() => { const from = Date.now(); while (Date.now() - from < 700); });
-    }) as net.LookupFunction;
+    patientConnects();
     await new Promise<void>((resolve, reject) => {
       const socket = net.connect({ host: 'two-addresses.test', port, lookup, autoSelectFamily: true });
-      socket.on('connect', () => { socket.destroy(); resolve(); });
-      socket.on('error', reject);
+      socket.once('connect', () => { socket.destroy(); resolve(); });
+      socket.once('error', reject);
     });
   } finally {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(before);
     server.close();
   }
 });
@@ -2699,12 +2706,37 @@ test('sharing: the row carries share, "off" included, once the backend takes it'
   const slug = h.runner.get(a.id).share!.slug;
   assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug });
 
-  // "off" goes up too, so Alex's page for the link keeps its controls.
+  // Whether the pictures go with it, only to a backend that takes that.
+  backend = SHARE_PICTURES_API_VERSION;
+  await sync.stop();
+  sync.start();
+  await tick(20);
+  await sync.flushNow();
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug, pictures: true });
+  h.runner.share(a.id, { pictures: false });
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick(20);
+  await sync.flushNow();
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'link', slug, pictures: false });
+
+  // "off" goes up too, so Alex's page for the link keeps its controls, and
+  // without the pictures it stays, until it's said otherwise.
   h.runner.share(a.id, { access: 'off' });
   h.clock.advance(SYNC_COALESCE_MS);
   await tick(20);
   await sync.flushNow();
-  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'off', slug });
+  assert.deepEqual(docs().filter((d) => d.threadId === a.id).at(-1)!.share, { access: 'off', slug, pictures: false });
+  // A switch pressed on a sheet that hadn't heard: the link stays stopped.
+  assert.equal(h.runner.share(a.id, { pictures: true }).thread.share!.access, 'off');
+  h.runner.share(a.id, { pictures: false });
+  // A release from before it writes `share` afresh: back on this one, they stay out.
+  h.runner.threads.get(a.id)!.rec.share = { access: 'link', slug, updatedAt: '2026-12-28T00:00:00.000Z' };
+  assert.equal(h.runner.get(a.id).share!.pictures, false);
+  // Packed for a move, which has the sharing as it was: refused, not lost.
+  h.runner.threads.get(a.id)!.rt.moving = { moveId: 'm', to: 'r2', toName: 'Mini', state: 'packing' };
+  assert.throws(() => h.runner.share(a.id, { pictures: true }), /moving to another runner/);
+  assert.throws(() => h.runner.share(h.runner.create({ text: 'two', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread.id, { pictures: false }), /isn't shared/);
+  await sync.stop();
 });
 
 // A PNG's header, enough for the sniffing a shared picture gets.
@@ -2791,12 +2823,81 @@ test('sharing: pictures of a shared thread go to file storage, once each, and go
   await sync.flushNow();
   assert.equal(uploads.length, 1);
 
+  const flush = async () => {
+    h.clock.advance(SYNC_COALESCE_MS);
+    await tick(20);
+    await sync.flushNow();
+  };
+  const drops = () => calls.filter((c) => c.fn === 'sync:dropShareImages').map((c) => c.args);
+  // Sharing it without its pictures drops them, and a new one doesn't go.
+  h.runner.share(t.id, { access: 'link', pictures: false });
+  await flush();
+  assert.deepEqual(drops(), [{ key: 'k', threadId: t.id }]);
+  stored = [];
+  s.text('m2', `Again: ![The chart](${pic})`);
+  await flush();
+  assert.equal(uploads.length, 1);
+  // With them again: both go up.
+  h.runner.share(t.id, { access: 'link', pictures: true });
+  await flush();
+  assert.equal(uploads.length, 3);
+
   // Stopping sharing drops them from the mirror.
   h.runner.share(t.id, { access: 'off' });
-  h.clock.advance(SYNC_COALESCE_MS);
+  await flush();
+  assert.deepEqual(drops(), [{ key: 'k', threadId: t.id }, { key: 'k', threadId: t.id }]);
+});
+
+test("sharing: turning pictures off, or stopping, is written at once, not after the pictures still going up", async () => {
+  const h = makeHarness();
+  const rows: unknown[] = [];
+  const held: (() => void)[] = [];
+  let hold = false;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://x.convex.cloud', runnerId: 'r1' },
+    key: 'k',
+    runner: h.runner,
+    home: h.cfg.home,
+    version: '0.1.0+test',
+    startedAt: '2026-10-29T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: SHARE_PICTURES_API_VERSION };
+      if (fn === 'sync:upsertThreads') rows.push(...(args.threads as ThreadDoc[]).map((d) => d.share && [d.share.access, d.share.pictures]));
+      if (fn === 'sync:shareImages') return [];
+      if (fn === 'sync:iconUploadUrl') return 'https://upload.example/u';
+      return null;
+    },
+    upload: async () => {
+      if (hold && !held.length) await new Promise<void>((r) => held.push(r));
+      return 'st_1';
+    },
+  });
+  const t = h.runner.create({ text: 'draw it', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const pic = path.join(paths.media(h.cfg.home, t.id), 'chart.png');
+  fs.mkdirSync(path.dirname(pic), { recursive: true });
+  fs.writeFileSync(pic, pngBytes(32, 16));
+  const s = session(h, t.id);
+  s.init();
+  s.text('m1', `![The chart](${pic})`);
+  s.result('completed');
+  await tick();
+  sync.start();
   await tick(20);
   await sync.flushNow();
-  assert.deepEqual(calls.filter((c) => c.fn === 'sync:dropShareImages').map((c) => c.args), [{ key: 'k', threadId: t.id }]);
+  hold = true;
+  h.runner.share(t.id, { access: 'link' });
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick(20);
+  assert.equal(held.length, 1, 'the picture is on its way');
+  h.runner.share(t.id, { pictures: false });
+  await tick(20);
+  assert.deepEqual(rows.at(-1), ['link', false]);
+  held.forEach((go) => go());
+  await tick(20);
+  await sync.flushNow();
+  await sync.stop();
 });
 
 test('sharing: a shared thread seen before it comes across in a handover has its pictures sent once it arrives', async () => {
@@ -3971,10 +4072,26 @@ test('a phone answer in scrubbed words reaches the CLI in the real ones', async 
   const comma = `Key ${FAKE_KEY}, prod`;
   internals.pending.set('c', { approvalId: 'b', kind: 'question', questions: [{ question: 'Which?', multiSelect: true, options: [{ label: comma }, { label: 'No' }] }] });
   assert.deepEqual(internals.realAnswers('c', 'b', { 'Which?': 'Key [REDACTED], prod, No' }), { 'Which?': `${comma}, No` });
+  // By number: a phone sends one Convex can't take as a field name that way.
+  internals.pending.set('n', { approvalId: 'd', kind: 'question', questions: [{ question: 'Plain?', multiSelect: false, options: [{ label: 'Yes' }] }, { question: `Line one\nLine two?`, multiSelect: false, options: [{ label }, { label: 'No' }] }] });
+  assert.deepEqual(internals.realAnswers('n', 'd', { 'Plain?': 'Yes', 1: 'The key [REDACTED]' }), { 'Plain?': 'Yes', 'Line one\nLine two?': label });
+  internals.pending.set('d', { approvalId: 'e', kind: 'question', questions: [{ question: '1', multiSelect: false, options: [] }, { question: 'One\nTwo?', multiSelect: false, options: [] }] });
+  assert.deepEqual(internals.realAnswers('d', 'e', { 1: 'first' }), { 1: 'first' }, "a question's own text comes before another's number");
+  internals.pending.set('two', { approvalId: 'f', kind: 'question', questions: ['1', '0', '02'].map((question) => ({ question, multiSelect: false, options: [] })) });
+  for (const sent of [{ 0: 'zero', 1: 'one' }, { '02': 'Skip' }] as Record<string, string>[]) assert.deepEqual(internals.realAnswers('two', 'f', sent), sent);
   // Asked while another card came and took the row (Codex review).
   internals.cardsBehind.set('t', [internals.pending.get('t')]);
   internals.pending.set('t', { approvalId: 'newer', kind: 'approval', title: 'x', options: [] });
   assert.deepEqual(internals.realAnswers('t', 'a', { 'Use [REDACTED] here?': 'The key [REDACTED]', 'Plain?': 'Yes' }), { [q]: label, 'Plain?': 'Yes' });
+});
+
+test("an answer sent for one question is never given to another by its number or header", () => {
+  const ask = (...qs: [string, string?][]) => qs.map(([question, header]) => ({ question, ...(header ? { header } : {}), multiSelect: false, options: [] }));
+  const through = (qs: ReturnType<typeof ask>, picks: Record<string, string>) => matchAnswers(qs, wireAnswers(qs, picks));
+  assert.deepEqual(through(ask(['One\nTwo?'], ['Café?']), { 'One\nTwo?': 'A', 'Café?': 'B' }), { 'One\nTwo?': 'A', 'Café?': 'B' });
+  assert.deepEqual(through(ask(['One\nTwo?'], ['0']), { 'One\nTwo?': 'Yes', 0: 'No' }), { 0: 'No' });
+  assert.deepEqual(matchAnswers(ask(['Café?'], ['Deploy?', 'Café?']), { 'Café?': 'Yes' }), { 'Café?': 'Yes' });
+  assert.deepEqual(matchAnswers(ask(['Deploy?', 'Ship']), { Ship: 'Yes' }), { 'Deploy?': 'Yes' });
 });
 
 test("an archived thread's folder is looked at for its history", async () => {
@@ -5828,4 +5945,50 @@ test('cloud idle waits for a take and its receipt, rechecks pending work and fen
   await closing;
   assert.equal(sync.cloudQuiet(), null);
   assert.equal(calls.filter(c => c.fn === 'sync:takeCommand').length, 1);
+});
+
+test("the user's access change from the main Mac is applied; an agent's, the phone's, Plan first and Full access over an outside hold aren't", async () => {
+  const base = makeHarness();
+  let slow = 0;
+  const { h, sync, push, calls } = setupFull({ hold: (fn) => {
+    if (fn === 'sync:takeCommand' && slow) base.clock.advance(slow);
+    return undefined;
+  } }, base);
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', permissionMode: 'ask' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.result('completed');
+  await tick();
+  let n = 0;
+  const send = async (args: Record<string, unknown>) => {
+    const commandId = `access${++n}`;
+    push([{ commandId, kind: 'update', threadId: t.id, args, createdAt: n }]);
+    await tick(20);
+    return calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args).find((f) => f.commandId === commandId);
+  };
+  const mode = () => h.runner.get(t.id).permissionMode;
+  for (const args of [{}, { from: 'phone' }, { from: 'mac', by: 'agent' }, { from: 'mac', by: 'runner' }]) {
+    assert.equal((await send({ permissionMode: 'full', ...args }))?.ok, false, JSON.stringify(args));
+  }
+  for (const permissionMode of ['plan', 'root', null]) assert.equal((await send({ permissionMode, from: 'mac' }))?.ok, false, String(permissionMode));
+  assert.equal(mode(), 'ask');
+  const raised = await send({ permissionMode: 'full', from: 'mac' });
+  assert.deepEqual([raised?.ok, JSON.parse(String(raised?.result)), mode()], [true, { permissionMode: 'full' }, 'full']);
+  assert.equal((await send({ permissionMode: 'auto', from: 'mac' }))?.ok, true);
+  assert.equal(mode(), 'auto');
+  // Taken in time, but told so after the main Mac may have given up.
+  slow = 5_001;
+  assert.match(String((await send({ permissionMode: 'full', from: 'mac' }))?.note), /too slow/);
+  assert.equal(mode(), 'auto');
+  slow = 0;
+  h.runner.threads.get(t.id)!.rec.outside = { source: 'email', since: '2026-12-25T00:00:00.000Z' } as never;
+  const held = await send({ permissionMode: 'full', from: 'mac' });
+  assert.equal(held?.ok, false);
+  assert.match(String(held?.note), /holding this thread back/);
+  assert.equal(mode(), 'auto');
+  assert.ok(h.runner.get(t.id).outside, 'the hold stays');
+  assert.equal((await send({ permissionMode: 'ask', from: 'mac' }))?.ok, true, 'less access is fine');
+  assert.ok(h.runner.get(t.id).outside);
 });

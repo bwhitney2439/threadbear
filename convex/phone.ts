@@ -3,6 +3,7 @@
 // Queries read the mirror; mutations only ever add a row to `commands`,
 // which the owning runner applies (docs/convex-backend.md, section 5) and
 // marks done or failed. Nothing here touches a runner directly.
+import { phoneProfile, readPhoneProfile, setPicture } from './profile';
 import { ConvexError, v, type Infer } from 'convex/values';
 import { action, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { components, internal } from './_generated/api';
@@ -10,6 +11,7 @@ import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
 import { mailReply, messageButton, noteCard, projectTask, taskActivityItem, taskActivityPage, runnerDefaults, taskBadgeValidator, taskBadgesValidator, agentFinishedValidator, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { FRAME_GUARD } from './artifactPage';
 import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { carryOnArg } from './relay';
@@ -20,6 +22,7 @@ import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableT
 import { HEADS_MARK } from './projectHeads';
 import { describeTaskChanges, listTaskChanges } from '../runner/src/task-changes';
 import { badProjectTask, findAskTaskProblem, findTaskChangesProblem, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_AUTO_FIELDS, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TEXT_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
+import { searchLine, whoSaid } from '../runner/src/search-line';
 import { findParseViewProblem } from '../runner/src/task-view-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
@@ -27,7 +30,10 @@ import {
   artifactAccessRequestItem,
   artifactAccessResolveAction,
   artifactAccessResolveResult,
+  artifactVisibility,
+  listArtifacts,
   listPendingArtifactAccessRequests,
+  readOwnerPreview,
   resolveArtifactAccessRequest as settleArtifactAccessRequest,
 } from './artifacts';
 
@@ -52,6 +58,7 @@ const WAITING_BYTES_PER_RUNNER = 8 * 1024 * 1024;
 const WAITING_LIMIT = 50;
 
 const row = v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) });
+const foundRow = row.extend({ hit: v.optional(v.object({ seq: v.number(), line: v.string(), who: v.optional(v.union(v.literal('you'), v.literal('agent'), v.literal('tool'))), at: v.string() })) });
 const message = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant')), text: v.string(), origin: v.optional(v.string()), at: v.string() });
 const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), wakeReason: v.optional(v.string()), noteCard: v.optional(noteCard), startedThreadId: v.optional(v.string()), reply: v.optional(mailReply), at: v.string() });
 // phone:thread's newest text messages for an old phone, and how far back it
@@ -203,9 +210,7 @@ export const runners = query({
   // prStates (API 175): it says what a PR's title and state are (phone:prStates).
   // askTask (API 177): it answers a task's Ask librarian box (phone:askTask),
   // only with taskWorkspace.
-  // box (API 166): a virtual runner's box, which runs one thread and starts
-  // none, so the apps leave "Start it in a new thread" out of its menus.
-  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), box: v.optional(v.boolean()), taskWorkspace: v.optional(v.boolean()), parseView: v.optional(v.boolean()), prStates: v.optional(v.boolean()), askTask: v.optional(v.boolean()), taskBadge: v.optional(taskBadgeValidator), taskBadges: v.optional(taskBadgesValidator), agentFinished: v.optional(agentFinishedValidator), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()), usagePools: v.optional(v.array(usagePool)), defaults: v.optional(runnerDefaults) })),
+  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), taskWorkspace: v.optional(v.boolean()), parseView: v.optional(v.boolean()), prStates: v.optional(v.boolean()), askTask: v.optional(v.boolean()), taskBadge: v.optional(taskBadgeValidator), taskBadges: v.optional(taskBadgesValidator), agentFinished: v.optional(agentFinishedValidator), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()), usagePools: v.optional(v.array(usagePool)), defaults: v.optional(runnerDefaults) })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
     const saved = await readRunnerOrder(ctx);
@@ -214,7 +219,7 @@ export const runners = query({
     // placed ones is online, so the phone never falls back to just "the
     // first listed", which with no main Mac known is a runner key's.
     const main = await mainOwnerRunner(ctx, runners, false);
-    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, ...(r.box ? { box: true } : {}), ...(r.taskWorkspace ? { taskWorkspace: true } : {}), ...(r.taskWorkspace && r.parseView ? { parseView: true } : {}), ...(r.prStates ? { prStates: true } : {}), ...(r.taskWorkspace && r.askTask ? { askTask: true } : {}), ...(r.taskWorkspace && r.taskBadge ? { taskBadge: r.taskBadge } : {}), ...(r.taskWorkspace && r.taskBadges ? { taskBadges: r.taskBadges } : {}), ...(r.taskWorkspace && r.agentFinished?.length ? { agentFinished: r.agentFinished } : {}), version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}), ...(r.usagePools ? { usagePools: r.usagePools } : {}), ...(r.defaults ? { defaults: r.defaults } : {}) }));
+    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, ...(r.taskWorkspace ? { taskWorkspace: true } : {}), ...(r.taskWorkspace && r.parseView ? { parseView: true } : {}), ...(r.prStates ? { prStates: true } : {}), ...(r.taskWorkspace && r.askTask ? { askTask: true } : {}), ...(r.taskWorkspace && r.taskBadge ? { taskBadge: r.taskBadge } : {}), ...(r.taskWorkspace && r.taskBadges ? { taskBadges: r.taskBadges } : {}), ...(r.taskWorkspace && r.agentFinished?.length ? { agentFinished: r.agentFinished } : {}), version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}), ...(r.usagePools ? { usagePools: r.usagePools } : {}), ...(r.defaults ? { defaults: r.defaults } : {}) }));
   },
 });
 
@@ -356,18 +361,75 @@ export const threadsSince = query({
 // ones. Convex's full-text search matches whole words, the last one as a
 // prefix, so "sett" finds "settings". Titles first, then the librarian's
 // search words (API 74), then the last reply.
-// `everywhere` (API 74, a newer phone, which puts each in its own section):
-// threads in any list, and a word said in any message of a thread, after
-// those, so "dentist" finds the thread where the agent searched the email
-// for one. Without it, archived threads as before.
+// `everywhere` (API 74, a newer phone and the website, which put each in its
+// own section): threads in any list, and a word said in any message of a
+// thread, after those, so "dentist" finds the thread where the agent searched
+// the email for one. The thirty by name are then the best of every list, so with
+// more than thirty some old archived ones give way to threads in other lists.
+// Without it, archived threads as before.
+// `why` (API 185, with `everywhere`): `hit` on each thread the messages read
+// had the words in: which message, a line of it, who said it and when. One
+// found by name has it too when its message was among those read, none being
+// read for it.
 const SEARCH_LIMIT = 30;
-// Messages read for `everywhere`: a long thread can fill this alone, so more
-// than SEARCH_LIMIT, while each is a whole row of up to 12 KB.
-const SEARCH_MESSAGES = 60;
+// Places past those for threads found only by a message, when the names fill
+// them: thirty that matched by name meant messages weren't searched at all.
+const SEARCH_SAID = 10;
+// The most read of the messages for `everywhere`. They come best match first
+// and it stops once it has threads enough, so one long thread full of the word
+// is read past. Threads already found by name can still use it all up, as a
+// search index can only be told which threads to look in, not which to leave
+// out. Each is a whole row of up to 12 KB, so its text counts too.
+const SEARCH_MESSAGES = 200;
+const SEARCH_MESSAGE_CHARS = 500_000;
+
+// Whether a thread's name, search words or last reply has every one of these
+// words, the last as a prefix: one found by name, had there been room. Accents count,
+// as they do in Convex's search (its analyzer only lowercases).
+function namedFor(words: string): (t: Doc<'threads'>) => boolean {
+  const split = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const asked = split(words);
+  const start = asked.pop();
+  return (t) => {
+    const has = new Set(split(`${t.title} ${t.keywords ?? ''} ${t.preview}`));
+    return start !== undefined && asked.every((w) => has.has(w)) && [...has].some((w) => w.startsWith(start));
+  };
+}
+
+// The threads with these words in a message, best match first: `want` of them, none that's in `has`. Those with
+// the words in their name too only get the places the others leave. `best`:
+// that message for every thread met on the way, those in `has` too.
+async function threadsSaying(ctx: QueryCtx, words: string, want: number, has: ReadonlySet<string>): Promise<{ threads: Doc<'threads'>[]; best: Map<string, Doc<'messages'>> }> {
+  const out: Doc<'threads'>[] = [];
+  const spare: typeof out = [];
+  const best = new Map<string, Doc<'messages'>>();
+  const seen = new Set(has);
+  const named = namedFor(words);
+  let read = 0;
+  let chars = 0;
+  for await (const message of ctx.db.query('messages').withSearchIndex('search_text', (q) => q.search('text', words))) {
+    read++;
+    chars += message.text.length;
+    // Not a login's note (API 78): the phone doesn't show those, so a
+    // thread found by one would have nothing in it to match.
+    if (message.role !== 'note' && !best.has(message.threadId)) best.set(message.threadId, message);
+    if (message.role !== 'note' && !seen.has(message.threadId)) {
+      seen.add(message.threadId);
+      const thread = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', message.threadId))
+        .first();
+      if (thread) (named(thread) ? spare : out).push(thread);
+    }
+    if (out.length >= want || read >= SEARCH_MESSAGES || chars >= SEARCH_MESSAGE_CHARS) break;
+  }
+  return { threads: [...out, ...spare].slice(0, want), best };
+}
+
 export const search = query({
-  args: { token: v.string(), text: v.string(), everywhere: v.optional(v.boolean()) },
-  returns: v.array(row),
-  handler: async (ctx, { token, text, everywhere }) => {
+  args: { token: v.string(), text: v.string(), everywhere: v.optional(v.boolean()), why: v.optional(v.boolean()) },
+  returns: v.array(foundRow),
+  handler: async (ctx, { token, text, everywhere, why }) => {
     await checkPhoneToken(ctx, token);
     const owners = projectOwners(ctx);
     const words = text.trim();
@@ -377,33 +439,22 @@ export const search = query({
         .query('threads')
         .withSearchIndex(index, (q) => (everywhere ? q.search(field, words) : q.search(field, words).eq('view', 'den')))
         .take(SEARCH_LIMIT);
-    const found = [...(await byField('search_title', 'title')), ...(await byField('search_keywords', 'keywords')), ...(await byField('search_preview', 'preview'))];
-    const seen = new Set<string>();
-    const out = [];
-    for (const t of found) {
-      if (seen.has(t.threadId) || out.length >= SEARCH_LIMIT) continue;
-      seen.add(t.threadId);
-      out.push(await stripThread(t, owners));
+    const byName = new Map<string, Doc<'threads'>>();
+    for (const t of [...(await byField('search_title', 'title')), ...(await byField('search_keywords', 'keywords')), ...(await byField('search_preview', 'preview'))]) {
+      if (!byName.has(t.threadId)) byName.set(t.threadId, t);
     }
-    if (everywhere && out.length < SEARCH_LIMIT) {
-      const said = await ctx.db
-        .query('messages')
-        .withSearchIndex('search_text', (q) => q.search('text', words))
-        .take(SEARCH_MESSAGES);
-      for (const m of said) {
-        // Not a login's note (API 78): the phone doesn't show those, so a
-        // thread found by one would have nothing in it to match.
-        if (m.role === 'note') continue;
-        if (seen.has(m.threadId) || out.length >= SEARCH_LIMIT) continue;
-        seen.add(m.threadId);
-        const t = await ctx.db
-          .query('threads')
-          .withIndex('by_threadId', (q) => q.eq('threadId', m.threadId))
-          .first();
-        if (t) out.push(await stripThread(t, owners));
-      }
-    }
-    return out;
+    const named = [...byName.values()].slice(0, SEARCH_LIMIT);
+    if (!everywhere) return Promise.all(named.map((t) => stripThread(t, owners)));
+    // None of these, those past the thirty included: they'd take the places of the rest.
+    const { threads: said, best } = await threadsSaying(ctx, words, Math.max(SEARCH_SAID, SEARCH_LIMIT - named.length), new Set(byName.keys()));
+    const rest = [...byName.values()].slice(SEARCH_LIMIT, SEARCH_LIMIT + SEARCH_SAID - said.length);
+    return Promise.all(
+      [...named, ...said, ...rest].map(async (t) => {
+        const m = why ? best.get(t.threadId) : undefined;
+        const who = m && whoSaid(m);
+        return { ...(await stripThread(t, owners)), ...(m ? { hit: { seq: m.seq, line: searchLine(m.text, words), ...(who ? { who } : {}), at: m.at } } : {}) };
+      }),
+    );
   },
 });
 
@@ -1510,7 +1561,7 @@ export const parseView = mutation({
     const problem = findParseViewProblem(text, current);
     if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
     const r = runnerId.length > 100 ? null : await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
-    if (!r || r.box) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
+    if (!r) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
     if (!r.parseView || !r.taskWorkspace) throw new ConvexError({ kind: 'badArgs', message: "That Mac's Threadbear needs updating to read views in words." });
     return queue(ctx, me.id, runnerId, 'parseView', undefined, { text, ...(current != null ? { current } : {}) });
   },
@@ -1550,7 +1601,7 @@ export const applyTaskChanges = mutation({
 
 async function askingRunner(ctx: MutationCtx, runnerId: string): Promise<void> {
   const r = runnerId.length > 100 ? null : await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
-  if (!r || r.box) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
+  if (!r) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
   if (!r.askTask || !r.taskWorkspace) throw new ConvexError({ kind: 'badArgs', message: "That Mac's Threadbear needs updating to ask the librarian from here." });
 }
 
@@ -1559,8 +1610,7 @@ async function askingRunner(ctx: MutationCtx, runnerId: string): Promise<void> {
 // docs/convex-backend.md): a prStates command for no thread, so it holds up
 // nothing sent to one, which the thread's runner answers from its own gh.
 // phone:command returns that as `result`. Null, with nothing queued, when that
-// runner can't say now: it's offline, from before, or a box, which reading a
-// thread mustn't wake. The pill then shows only what its link says.
+// runner can't say now: it's offline or from before. The pill then shows only what its link says.
 export const prStates = mutation({
   args: { token: v.string(), threadId: v.string(), urls: v.array(v.string()) },
   returns: v.union(v.id('commands'), v.null()),
@@ -1571,7 +1621,7 @@ export const prStates = mutation({
     }
     const t = await findThread(ctx, threadId);
     const r = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', t.runnerId)).first();
-    if (!r || r.box || !r.prStates || r.draining || Date.now() - r.lastSeenAt > ONLINE_MS) return null;
+    if (!r || !r.prStates || r.draining || Date.now() - r.lastSeenAt > ONLINE_MS) return null;
     return queue(ctx, me.id, t.runnerId, 'prStates', undefined, { urls: [...new Set(urls)] });
   },
 });
@@ -1650,6 +1700,8 @@ export const respondReview = mutation({
       notes: v.array(v.object({ id: v.string(), text: v.string() })),
       reply: v.optional(v.string()),
       none: v.optional(v.boolean()),
+      noneFor: v.optional(v.array(v.string())),
+      later: v.optional(v.array(v.string())),
       marks: v.optional(v.array(reviewMark)),
     }),
   },
@@ -1662,6 +1714,10 @@ export const respondReview = mutation({
     if ((draft.pickedIds?.length ?? 0) > 12 || draft.notes.length > 12 || (draft.reply?.length ?? 0) > 8000 ||
         draft.notes.some((n) => n.text.length > 4000 || n.id.length > 200) || (draft.pickedId?.length ?? 0) > 200 ||
         (draft.pickedIds ?? []).some((id) => id.length > 200)) throw new ConvexError('The review answer is too long.');
+    // Question names (API 189); the runner checks they're the review's own.
+    for (const names of [draft.noneFor, draft.later]) {
+      if (names && (names.length > 12 || names.some((q) => q.length > 200))) throw new ConvexError('The review answer is too long.');
+    }
     if (marks && (marks.length > MAX_REVIEW_MARKS || marks.some((m) =>
       !Number.isSafeInteger(m.n) || m.n < 1 || !Number.isSafeInteger(m.shot) || m.shot < 0 || m.shot >= MAX_REVIEW_SHOTS || m.optionId.length > 200 ||
       m.box.length !== 4 || m.box.some((x) => !Number.isFinite(x) || x < 0 || x > 1)))) throw new ConvexError('Invalid marks in the review answer.');
@@ -1836,16 +1892,63 @@ export const resolveArtifactAccessRequest = mutation({
   },
 });
 
+// The phone's Live pages page (API 188): every page with a web copy, newest
+// first, and never the page itself. Asked once as it opens and on a refresh,
+// not followed, so a page saving doesn't read the whole table again. The path
+// hash stays between the runner and here. `project` is the title now of the
+// one the Mac lists the page under (API 190), so a rename shows.
+export const livePages = query({
+  args: { token: v.string() },
+  returns: v.array(v.object({ url: v.string(), title: v.string(), visibility: artifactVisibility, hasTables: v.boolean(), updatedAt: v.number(), project: v.optional(v.string()) })),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    const rows = await listArtifacts(ctx);
+    const titles = new Map<string, string>();
+    const owners = projectOwners(ctx);
+    for (const id of new Set(rows.flatMap((r) => r.projectId ?? []))) {
+      const runnerId = await owners(id);
+      // Only an owner's own runner files pages, so another's project with
+      // the id (once the owner's has gone) isn't its name.
+      const runner = runnerId ? await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique() : null;
+      const p = runnerId && runner?.byOwner && !(await hasLiveKey(ctx, runnerId)) ? await ctx.db.query('projectHeads').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', id)).unique() : null;
+      if (p) titles.set(id, p.title);
+    }
+    return rows
+      .map(({ url, title, visibility, hasTables, updatedAt, projectId }) => {
+        const project = projectId === undefined ? undefined : titles.get(projectId);
+        return { url, title, visibility, hasTables, updatedAt: updatedAt ?? 0, ...(project ? { project } : {}) };
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+});
+
+// One page, for the phone to run sealed. `guard` is the website's own frame
+// guard, which a web view that can't switch WebRTC off (Android's) runs first.
+export const livePage = query({
+  args: { token: v.string(), slug: v.string() },
+  returns: v.union(v.null(), v.object({ html: v.string(), guard: v.string() }), v.object({ download: v.string(), guard: v.string() })),
+  handler: async (ctx, { token, slug }) => {
+    await checkPhoneToken(ctx, token);
+    const page = await readOwnerPreview(ctx, slug);
+    return page ? { ...page, guard: FRAME_GUARD } : null;
+  },
+});
+
 // Shares the thread by link, stops sharing it, or gives it a new link
 // (API 8; docs/website.md, "Sharing"), from the website. The runner
 // applies it as the Mac app's share button does.
 export const share = mutation({
-  args: { token: v.string(), threadId: v.string(), access: v.union(v.literal('off'), v.literal('link')), newLink: v.optional(v.boolean()) },
+  // pictures (API 191): whether its pictures are shared too; left out, as it
+  // was. With it, access can be left out, so only that changes.
+  args: { token: v.string(), threadId: v.string(), access: v.optional(v.union(v.literal('off'), v.literal('link'))), newLink: v.optional(v.boolean()), pictures: v.optional(v.boolean()) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, threadId, access, newLink }) => {
+  handler: async (ctx, { token, threadId, access, newLink, pictures }) => {
     const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, me.id, t.runnerId, 'share', threadId, { access, ...(newLink ? { newLink: true } : {}) });
+    if (access === undefined && pictures === undefined) throw new ConvexError({ kind: 'invalid', message: 'access is "off" or "link"' });
+    // An older runner would ignore it and go on sharing them.
+    if (pictures !== undefined && t.share?.pictures === undefined) throw new ConvexError({ kind: 'invalid', message: "That computer's Threadbear is too old to leave the pictures out. Update it there first." });
+    return queue(ctx, me.id, t.runnerId, 'share', threadId, { ...(access === undefined ? {} : { access }), ...(newLink ? { newLink: true } : {}), ...(pictures === undefined ? {} : { pictures }) });
   },
 });
 
@@ -1896,9 +1999,6 @@ export const carryOn = mutation({
     const t = await findThread(ctx, threadId);
     // A row with no follow-ups (none now, or left out of a row too big) has nothing to check against: refused.
     if (t.next?.[carry.index] !== carry.text) throw new ConvexError({ kind: 'badArgs', message: "That follow-up isn't on the card any more." });
-    const runner = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', t.runnerId)).unique();
-    // A box runs its one thread (boxes.ts): a new one is boxes:startThread's.
-    if (runner?.box) throw new ConvexError({ kind: 'badArgs', message: "That thread runs on a virtual runner, which takes no new threads. Start one from the Mac." });
     return queue(ctx, me.id, t.runnerId, 'create', threadId, { text: '', carryOn: carry });
   },
 });
@@ -2031,6 +2131,35 @@ export const discardImage = mutation({
   },
 });
 
+// Whose Threadbear it is (API 193, convex/profile.ts): the picture at the top
+// of the Inbox, and the name on its menu.
+export const profile = query({
+  args: { token: v.string() },
+  returns: phoneProfile,
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readPhoneProfile(ctx);
+  },
+});
+
+// A photo this phone uploaded, or none to take the picture away. Only its own
+// (phoneUploads), as a command's are: another file's id would put that file
+// on every phone.
+export const setProfilePicture = mutation({
+  args: { token: v.string(), storageId: v.optional(v.id('_storage')) },
+  returns: phoneProfile,
+  handler: async (ctx, { token, storageId }) => {
+    const me = await checkPhoneToken(ctx, token);
+    if (storageId) {
+      const upload = await ctx.db.query('phoneUploads').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+      if (upload?.tokenId !== me.id) throw new ConvexError({ kind: 'notFound', message: 'that photo has gone' });
+    }
+    const old = await setPicture(ctx, storageId ?? null);
+    if (old) await deleteIfUnused(ctx, old);
+    return readPhoneProfile(ctx);
+  },
+});
+
 // Legacy Quick Ask stub: Quick Ask was removed, but older phone clients keep
 // the args validator so they receive a clean error rather than an arg crash.
 export const quickAsk = mutation({
@@ -2060,13 +2189,10 @@ export const quickAsk = mutation({
 // another, by name or by putting it in his order.
 // (Going by the latest heartbeat once sent half of them to Bruce; going by
 // most threads alone let a runner key claim a million threads to get them.)
-// A thread's box on a virtual runner (runners.box) is never one: it runs
-// its one thread, reachable or not (lib.ts boxStateReachable), and a new
-// thread on a virtual runner is boxes:startThread's.
 async function mainRunner(ctx: QueryCtx): Promise<string> {
   const all: Doc<'runners'>[] = [];
   for await (const r of ctx.db.query('runners')) all.push(r);
-  const online = (r: Doc<'runners'>) => !r.box && !r.draining && Date.now() - r.lastSeenAt <= ONLINE_MS;
+  const online = (r: Doc<'runners'>) => !r.draining && Date.now() - r.lastSeenAt <= ONLINE_MS;
   for (const id of await readRunnerOrder(ctx)) {
     const r = all.find((x) => x.runnerId === id);
     if (r && online(r)) return r.runnerId;
@@ -2082,7 +2208,7 @@ async function mainRunner(ctx: QueryCtx): Promise<string> {
 async function mainOwnerRunner(ctx: QueryCtx, runners: Doc<'runners'>[], onlineOnly: boolean): Promise<string | undefined> {
   let best: Doc<'runners'> | undefined;
   for (const r of runners) {
-    if (!r.byOwner || r.box || (onlineOnly && (r.draining || Date.now() - r.lastSeenAt > ONLINE_MS)) || (await hasLiveKey(ctx, r.runnerId))) continue;
+    if (!r.byOwner || (onlineOnly && (r.draining || Date.now() - r.lastSeenAt > ONLINE_MS)) || (await hasLiveKey(ctx, r.runnerId))) continue;
     if (!best || r.threadCount > best.threadCount || (r.threadCount === best.threadCount && r.lastSeenAt > best.lastSeenAt)) best = r;
   }
   return best?.runnerId;
@@ -2358,12 +2484,10 @@ async function commandVideos(ctx: QueryCtx, tokenId: Id<'tokens'>, videos: Infer
 
 // A runner the phone named for a new thread: one that has heartbeated here
 // (runners), or "any". Anything else would wait for ever, as nothing takes it.
-// Not a thread's box on a virtual runner: that runs its one thread only.
 async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
   if (runnerId === 'any') return runnerId;
   const r = runnerId.length > 100 ? null : await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
   if (!r) throw new ConvexError({ kind: 'notFound', message: 'no such runner' });
-  if (r.box) throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
   return runnerId;
 }
 

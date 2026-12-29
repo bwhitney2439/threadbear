@@ -6,11 +6,13 @@
 import { wakeNote } from './wake-note.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { picturesOfPages, type ReviewInput } from './reviews.ts';
+import { pagesBlankWithoutScripts, picturesOfPages, type ReviewInput } from './reviews.ts';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { Runner } from './runner.ts';
+import type { ReviewPageProblem } from './runner/reviews.ts';
+import { stills } from './review-media.ts';
 import { diffLines, splitLines } from './diff.ts';
 import type { Ask, Account, EffortLevel, ImageRef, PermissionMode, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
 import type { ToolApprovalAnswer } from './adapters/types.ts';
@@ -36,7 +38,7 @@ export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
 import { COUNCIL_ASK_FACTS, COUNCIL_STARTING, userAskedForCouncil } from './council.ts';
 import type { OpenPr } from './loose-ends.ts';
-import { archiveFromTool, askWhenFromTool, checksForReply, replyCheckNudge, replyCheckNudged, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, dismissedProjectStep, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, checksForReply, replyCheckNudge, replyCheckNudged, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, isMissingYesNoChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, toldProjectStep, stepsToTry, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -534,8 +536,10 @@ export function buildThreadbearTools(
   };
   const checkApprovalChoices = async (asks: Ask[]): Promise<void> => {
     for (const [index, ask] of asks.entries()) {
-      if (!isMissingApprovalChoices(ask) || await hasPendingComparison(ask)) continue;
-      throw new Error(`${APPROVAL_CHOICES_REQUIRED} Give asks[${index}].options at least two { label, does } answers, including a way to decline. If you need them to write or attach something, state the step directly, like “Attach a screenshot.” Keep any links and the other questions. Then call end_turn again.`);
+      if (!isMissingApprovalChoices(ask)) continue;
+      // A comparison's window has its own picks, not a yes or no to this.
+      if (!isMissingYesNoChoices(ask) && await hasPendingComparison(ask)) continue;
+      throw new Error(`${APPROVAL_CHOICES_REQUIRED} Give asks[${index}].options at least two { label, does } answers, including a way to say no. If you need them to write or attach something, state the step directly, like “Attach a screenshot.” Keep any links and the other questions. Then call end_turn again.`);
     }
   };
   const checkPlainCard = (needs: string, asks: Ask[], next: string[] | undefined, events: PersistedEvent[]): void => {
@@ -566,6 +570,12 @@ export function buildThreadbearTools(
     markNoted('openPr', events);
     return openPrNudge(open);
   };
+  // Whether a card hands over a step the agent could have tried: not Restart to
+  // Update, which is the user's, nor what stepsToTry leaves out.
+  const worthTrying = async (asks: Ask[]): Promise<boolean> => {
+    const steps = asks.filter((a) => !asksForAppRestart([a]));
+    return handsOverAStep(steps) && handsOverAStep(stepsToTry(steps, await recentEvents()));
+  };
   const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
     if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
     if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || (input.waitForRuns !== undefined && input.waitForRuns !== false) || alreadyNoted('project', events, projectStepNudged(events))) return undefined;
@@ -593,7 +603,8 @@ export function buildThreadbearTools(
     if (!live.length) return undefined;
     const recent = await recentEvents();
     const unanswered = unansweredItems(recent, next ?? []);
-    if (!unanswered.length && dismissedProjectStep(recent, live.map((p) => p.title))) return undefined;
+    // With nothing left unanswered it's worth saying once (needs.ts, toldProjectStep).
+    if (!unanswered.length && toldProjectStep(recent, live.map((p) => p.title))) return undefined;
     markNoted('project', events);
     return projectStepNudge(live, unanswered);
   };
@@ -1057,6 +1068,7 @@ export function buildThreadbearTools(
     ink: said(z.enum(['yellow', 'green', 'rose']), 'yellow points something out (default), green is what solves it, rose is a cost.', teach).optional(),
   })).max(6).optional().describe(teach ? 'Hand-drawn marks on path\u2019s picture, for what to notice. Only where they help, not on every picture.' : 'Marks on this picture, as an option\u2019s.');
   const pagePicturesAsked = new Set<string>();
+  const blankPagesAsked = new Set<string>();
   const reviewTools = [
     tool(
       'show_options',
@@ -1092,10 +1104,16 @@ export function buildThreadbearTools(
           for (const { picture } of shots) pagePicturesAsked.add(picture);
           throw new Error(`Not shown yet: ${shots.map(({ picture, page }) => `${picture} has ${path.basename(page)} beside it`).join(', ')}. Give the .html instead, which the user can click and try, with its size in <meta name="viewport" content="width=1280, height=800">. If the picture isn't of that page, call show_options again as it was.`);
         }
+        // A Mac draws these with their scripts run (page-stills.ts).
+        const blank = stills.canDrawPages() ? [] : pagesBlankWithoutScripts(input as ReviewInput, await folder('.'), blankPagesAsked);
+        if (blank.length) {
+          for (const page of blank) blankPagesAsked.add(page);
+          throw new Error(`Not shown yet: ${blank.join(', ')} ${blank.length === 1 ? 'has' : 'have'} nothing to see until a script runs, and thumbnails and phones show a still made without scripts, so the user would see a blank. Write what it first shows into the HTML itself (the script can draw over it), then call show_options again. If it can only be drawn by a script, call it again as it was.`);
+        }
         // Marks are checked by the runner (reviews.ts agentMarks).
-        const { review } = await control.createReview(selfId, input as Parameters<Runner['createReview']>[1]);
-        if (review.options.some(o => o.question)) return `Review ${review.id}: ${review.title}. Link review:${review.id} from one end_turn ask. Do not repeat the options as answer buttons. Wait for one reply across tabs.${oversizeShotsNote(review)}${unsizedPagesNote(review)}`;
-        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.${REVIEW_NOTE}${oversizeShotsNote(review)}${unsizedPagesNote(review)}`;
+        const { review, pageProblems } = await control.createReview(selfId, input as Parameters<Runner['createReview']>[1]);
+        if (review.options.some(o => o.question)) return `Review ${review.id}: ${review.title}. Link review:${review.id} from one end_turn ask. Do not repeat the options as answer buttons. Wait for one reply across tabs.${oversizeShotsNote(review)}${unsizedPagesNote(review)}${pageProblemsNote(pageProblems)}`;
+        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.${REVIEW_NOTE}${oversizeShotsNote(review)}${unsizedPagesNote(review)}${pageProblemsNote(pageProblems)}`;
       }),
     ),
   ];
@@ -1656,19 +1674,27 @@ export function buildThreadbearTools(
     tool(
       'list_projects',
       "Lists the user's projects: groupings above folders that carry goals, state and notes from thread to thread. Shows which this thread is in. A background librarian files threads into them; you can too (join_project), and should keep a project's state and notes current (update_project).",
-      { archived: z.boolean().optional().describe('Include archived projects.') },
-      handle(async ({ archived }) => {
+      { query: z.string().optional().describe('Only projects with all these words in their title, folders, goals or state.'), archived: z.boolean().optional().describe('Include archived projects.') },
+      handle(async ({ query, archived }) => {
         const mine = new Set(((await control.get(selfId)).projects ?? []).map((m) => m.id));
-        const list = await mustProjects().list({ archived });
-        if (!list.length) return 'No projects yet. create_project makes one.';
+        const every = await mustProjects().list({ archived });
+        if (!every.length) return 'No projects yet. create_project makes one.';
+        const words = (query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const list = every.filter((p) => {
+          const text = [p.id, p.title, ...p.folders, p.goals, p.state].join('\n').toLowerCase();
+          return words.every((w) => text.includes(w));
+        });
+        if (!list.length) return `No project has all of those words, of ${every.length}. Try fewer, or leave query out for the whole list.`;
+        // A hundred projects with a line of state each was 27 KB, for an agent after one.
+        const brief = list.length > PROJECTS_WITH_STATE;
         const line = (p: (typeof list)[number]) => {
           const bits = [`${p.id} "${p.title}"${mine.has(p.id) ? ' (this thread is in it)' : ''}${p.archived ? ' (archived)' : ''}`, `${p.threadCount} thread${p.threadCount === 1 ? '' : 's'}`];
           if (p.folders.length) bits.push(`folders ${p.folders.map(tilde).join(', ')}`);
-          const state = p.state.split('\n')[0];
+          const state = brief && !mine.has(p.id) ? '' : p.state.split('\n')[0];
           if (state) bits.push(`state: ${clip(state, 160)}`);
           return bits.join(' · ');
         };
-        return list.map(line).join('\n');
+        return [...list.map(line), ...(brief ? ['query narrows this, and shows where each one is up to.'] : [])].join('\n');
       }),
     ),
     tool(
@@ -1694,7 +1720,7 @@ export function buildThreadbearTools(
           `Goals: ${p.goals || '(none yet)'}`,
           `State: ${p.state || '(none yet)'}`,
           `Links: ${(p.links ?? []).map((l) => `${l.title} ${l.url}`).join(' · ') || 'none'}`,
-          ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title, false, workspace)] : []),
+          ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title, false, workspace, READ_PROJECT_TASKS)] : []),
           '',
           'Notes:',
           p.notes || '(none yet)',
@@ -2105,7 +2131,7 @@ export function buildThreadbearTools(
           throw new Error(signInNudge(missing));
         }
         // Sign-ins the turn needs and Restart to Update are the user's to do.
-        if (opts.tryFirstNote !== false && needs === 'you' && handsOverAStep(notSignIns(asks, signIns).filter((a) => !asksForAppRestart([a]))) && !alreadyNoted('tryFirst', events, triedFirstNudged(events))) {
+        if (opts.tryFirstNote !== false && needs === 'you' && (await worthTrying(notSignIns(asks, signIns))) && !alreadyNoted('tryFirst', events, triedFirstNudged(events))) {
           markNoted('tryFirst', events);
           throw new Error(tryFirstNudge());
         }
@@ -2260,7 +2286,7 @@ export function buildThreadbearTools(
           markNoted('signIn', events);
           throw new Error(signInNudge(missing));
         }
-        if (opts.tryFirstNote !== false && needs === 'you' && handsOverAStep(notSignIns(asks ?? [], signIns).filter((a) => !asksForAppRestart([a]))) && !alreadyNoted('tryFirst', events, triedFirstNudged(events))) {
+        if (opts.tryFirstNote !== false && needs === 'you' && (await worthTrying(notSignIns(asks ?? [], signIns))) && !alreadyNoted('tryFirst', events, triedFirstNudged(events))) {
           markNoted('tryFirst', events);
           throw new Error(tryFirstNudge());
         }
@@ -2520,13 +2546,19 @@ export function buildThreadbearTools(
         tool(
           'list_tasks',
           workspace ? 'Read tasks before planning. Use project "unfiled" for standalone tasks or task id for recent comments and history.' : "Lists a project's tasks and open questions, nested, open ones first, by #number. Read them before planning work on a project.",
-          { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.'), ...workspaceFields({ task: z.string().optional() }) },
+          { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.'), task: z.string().optional().describe('#number or id: that one in full.') },
           handle(async ({ project: q, all, task }) => {
-            if (workspace && task) {
-              const t = await taskStore.find(task, (q || task.startsWith('#')) ? (await taskProject(q)).id : undefined);
-              if (!t) throw new Error('Task not found. Use the full id.');
+            if (task) {
+              const at = q || /^#?\d+$/.test(task.trim()) ? await taskProject(q) : undefined;
+              const t = await taskStore.find(task, at?.id);
+              if (!t) throw new Error(`Task not found. Use its #number with the project it's in${workspace ? ', or the full id' : ''}.`);
+              // Its number is read where it's filed now, not where it was made
+              // or the project named, as an id finds it from any.
+              const filed = listMemberships(t)[0] ?? 'unfiled';
+              noteNumbersReadIn(selfId, at && belongs(t, at.id) ? at : await taskProject(filed).catch(() => ({ id: filed, title: filed })));
+              if (!workspace) return taskInFull(t);
               const page = await taskStore.activity?.({ taskId: t.id });
-              return [taskLines([t], 'Threadbear', true, true), 'Recent activity (context only):',
+              return [taskInFull(t, true), 'Recent activity (context only):',
                 ...(page?.items.slice(-25).map(i => i.createdAt + ' ' + i.by + ' ' + i.kind + ' ' + i.body) ?? [])].join('\n');
             }
             const p = await taskProject(q);
@@ -3384,6 +3416,21 @@ function unsizedPagesNote(review: { options: { id: string; shots?: { media?: Ima
   return ` No size, so drawn in a 1024 x 1024 square with the rest cut off: ${bare.join(', ')}. Unless that suits, add <meta name="viewport" content="width=1280, height=800"> with the page's own size and call show_options again.`;
 }
 
+// And one naming the pages whose still came out wrong (page-stills.ts), as
+// thumbnails, phones and the website show that still.
+export function pageProblemsNote(problems: ReviewPageProblem[] | undefined): string {
+  const named = (kind: ReviewPageProblem['problem']) => (problems ?? []).filter((p) => p.problem === kind).map((p) => `${p.option} shot ${p.shot}${p.error ? ` (${p.error})` : ''}`).join(', ');
+  const [blank, failed, undrawn] = [named('blank'), named('failed'), named('undrawn')];
+  if (!blank && !failed && !undrawn) return '';
+  return (
+    ' Thumbnails and phones show a still of each page, and some came out wrong.' +
+    (blank ? ` Blank: ${blank}.` : '') +
+    (failed ? ` A script threw an error: ${failed}.` : '') +
+    (undrawn ? ` Couldn't be drawn with its scripts, so it may look empty: ${undrawn}.` : '') +
+    " Unless that's how it should look, fix the page and call show_options again."
+  );
+}
+
 // In the server's instructions, which every thread sees from its first
 // turn. Tool descriptions aren't enough: the CLI defers MCP tools, so an
 // agent sees only their names until it loads one, and an agent that made
@@ -3562,23 +3609,61 @@ export function threadbearMcpServer(control: ThreadControl, selfId: string, sche
   return server;
 }
 
-// A project's tasks for list_tasks and read_project: nested two spaces a
-// level, open ones before closed, questions marked.
-export function taskLines(tasks: ProjectTask[], title: string, all = false, workspace = false): string {
-  if (!tasks.length) return `${title} has no ${all ? '' : 'open '}tasks or questions.`;
-  const ids = new Set(tasks.map((t) => t.id));
-  const closed = (t: ProjectTask) => t.state === 'done' || t.state === 'dropped';
-  const sorted = [...tasks].sort((a, b) => Number(closed(a)) - Number(closed(b)) || a.order - b.order);
+// list_projects with more than this leaves out where each is up to.
+const PROJECTS_WITH_STATE = 12;
+// The most task lines in read_project, which has the notes to show too.
+const READ_PROJECT_TASKS = 40;
+
+function openWithParents(tasks: ProjectTask[], closed: (t: ProjectTask) => boolean): ProjectTask[] {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const keep = new Set<string>();
+  for (const t of tasks) {
+    if (closed(t)) continue;
+    for (let at: ProjectTask | undefined = t; at && !keep.has(at.id); at = at.parentId ? byId.get(at.parentId) : undefined) keep.add(at.id);
+  }
+  return tasks.filter((t) => keep.has(t.id));
+}
+
+const taskClosed = (t: ProjectTask) => t.state === 'done' || t.state === 'dropped';
+
+function taskLine(t: ProjectTask, workspace: boolean): string {
+  const owner = t.owner ? (t.owner.kind === 'person' ? t.owner.name : t.owner.kind) : '';
+  const bits = [workspace ? t.id : '', ...(workspace ? t.tags ?? [] : []), t.type === 'question' ? 'question' : t.kind ?? '', t.list ?? '', t.priority ?? '', t.state, owner, t.due ? `due ${t.due}` : '', t.threadIds.length ? `threads ${t.threadIds.map((id) => id.slice(0, 8)).join(' ')}` : ''].filter(Boolean);
+  return `#${t.number} ${t.title} (${bits.join(' · ')})`;
+}
+
+// One task with everything on it, for list_tasks with `task`.
+export function taskInFull(t: ProjectTask, workspace = false): string {
+  return [
+    taskLine(t, workspace),
+    ...(t.details ? [t.details] : []),
+    ...(t.options?.length ? [`Options: ${t.options.map((o) => o.label).join(' | ')}`] : []),
+    ...(t.answer ? [`Answer: ${t.answer}`] : []),
+    ...(t.links?.length ? [`Links: ${t.links.map((l) => [l.title, l.url].filter(Boolean).join(' ')).join(' · ')}`] : []),
+  ].join('\n');
+}
+
+// A project's tasks for list_tasks and read_project: one line each, nested two
+// spaces a level, open ones before closed, questions marked. The details were
+// in here until 27 Dec 2026, and made up most of what read_project sent.
+// `max`: how many lines, for a reader who asked about more than the tasks.
+export function taskLines(tasks: ProjectTask[], title: string, all = false, workspace = false, max = Infinity): string {
+  // The store's list has what closed in the last month too, for the apps.
+  // Without `all`, a closed one shows only as the parent of an open one.
+  const shown = all ? tasks : openWithParents(tasks, taskClosed);
+  const left = tasks.length - shown.length;
+  const more = left ? [`${left} finished one${left === 1 ? '' : 's'} left out: list_tasks with all shows ${left === 1 ? 'it' : 'them'}.`] : [];
+  if (!shown.length) return [`${title} has no ${all ? '' : 'open '}tasks or questions.`, ...more].join('\n');
+  const ids = new Set(shown.map((t) => t.id));
+  const sorted = [...shown].sort((a, b) => Number(taskClosed(a)) - Number(taskClosed(b)) || a.order - b.order);
   const out: string[] = [];
   const line = (t: ProjectTask, depth: number) => {
-    const owner = t.owner ? (t.owner.kind === 'person' ? t.owner.name : t.owner.kind) : '';
-    const bits = [workspace ? t.id : '', ...(workspace ? t.tags ?? [] : []), t.type === 'question' ? 'question' : t.kind ?? '', t.list ?? '', t.priority ?? '', t.state, owner, t.due ? `due ${t.due}` : '', t.threadIds.length ? `threads ${t.threadIds.map((id) => id.slice(0, 8)).join(' ')}` : ''].filter(Boolean);
-    out.push(`${'  '.repeat(depth)}#${t.number} ${t.title} (${bits.join(' · ')})`);
-    if (t.details) out.push(`${'  '.repeat(depth + 1)}${t.details.replace(/\s+/g, ' ').slice(0, 300)}`);
-    if (t.options?.length) out.push(`${'  '.repeat(depth + 1)}Options: ${t.options.map((o) => o.label).join(' | ')}`);
-    if (t.answer) out.push(`${'  '.repeat(depth + 1)}Answer: ${t.answer.replace(/\s+/g, ' ').slice(0, 300)}`);
+    out.push(`${'  '.repeat(depth)}${taskLine(t, workspace)}${t.details || t.options?.length || t.answer || t.links?.length ? ' +' : ''}`);
     for (const c of sorted) if (c.parentId === t.id) line(c, depth + 1);
   };
   for (const t of sorted) if (!t.parentId || !ids.has(t.parentId)) line(t, 0);
-  return [`${title}'s tasks:`, ...out].join('\n');
+  const cut = out.length - max;
+  if (cut > 0) out.splice(max, cut, `… and ${cut} more: list_tasks has them all.`);
+  if (out.some((l) => l.endsWith(' +'))) more.unshift('+ has details: list_tasks with task shows them.');
+  return [`${title}'s tasks:`, ...out, ...more].join('\n');
 }

@@ -2,7 +2,7 @@
 // (archive-proof.ts, tb status), and of this computer's own index
 // (search_threads' answer). A test for each way text can be missing, on the
 // index alone; every one of them at random, with the runner, its worker and
-// Convex, is archive-schedule.test.ts's day at random.
+// Convex, is archive-schedule-today.test.ts's day at random.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -989,8 +989,8 @@ async function endOf(s: ArchiveSearch, query: string, more: object = {}): Promis
   assert.match(said, /^Nothing matches/);
   return said.split('\n').at(-1)!.replace(/ Private folders and.*/, '');
 }
-async function until(f: () => Promise<boolean>, what: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+async function until(f: () => Promise<boolean>, what: string, tries = 400): Promise<void> {
+  for (let i = 0; i < tries; i++) {
     if (await f().catch(() => false)) return;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -1628,7 +1628,7 @@ for (const seed of (process.env.LOCAL ?? '1,2,3,4').split(',').map(Number))
         save(id);
         await tried(s, id);
       }
-      await until(async () => !/being indexed/.test(await s.search('another', { query: 'nowhere', mode: 'exact' })), 'all read');
+      await until(async () => !/being indexed/.test(await s.search('another', { query: 'nowhere', mode: 'exact' })), 'all read', 1600); // Over 20 s on a slow Mac's update build.
       for (const [w, t] of words) await look(s, w, t);
       for (const id of ids) {
         if (secret.has(id)) continue;

@@ -6,9 +6,10 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { makePng } from '../helpers/png.ts';
-import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
+import { buildThreadbearTools, pageProblemsNote } from '../../src/threadbear-mcp.ts';
+import type { DrawnPage, PageProblem } from '../../src/page-stills.ts';
 import { pageSize, pageSizeFor, stills, withCharset } from '../../src/review-media.ts';
-import { PASSED_OVER_TAIL, fitReview, keepPictureMarkers, picturesOfPages, webLinksOnly } from '../../src/reviews.ts';
+import { PASSED_OVER_TAIL, fitReview, keepPictureMarkers, drawsOnlyByScript, picturesOfPages, webLinksOnly } from '../../src/reviews.ts';
 import type { ImageRef, ReviewDraft } from '../../src/protocol.ts';
 
 function fixture() {
@@ -492,6 +493,45 @@ test('a page that says its size keeps it, with a still in its shape; one that do
   if(process.platform==='darwin') assert.deepEqual(asked,[{width:1280,height:800}]);
 });
 
+test('a page with nothing to see until its script runs is known from its HTML', () => {
+  const black='<!doctype html><meta charset="utf-8"><title>Tasks</title><style>.ph{background:#000}</style><body><div class="ph"></div><script>let open=false;draw("<p>Tasks</p>")</script>';
+  assert.equal(drawsOnlyByScript(black),true);
+  assert.equal(drawsOnlyByScript(black.replace('<div class="ph">','<div class="ph"><h1>Tasks</h1>')),false,'words of its own');
+  assert.equal(drawsOnlyByScript(black.replace('<div class="ph">','<div class="ph"><IMG src=a.png>')),false,'a picture of its own');
+  assert.equal(drawsOnlyByScript('<style>body{background:red}</style><div></div>'),false,'no script to wait for');
+  assert.equal(drawsOnlyByScript('<div title="a > b"></div><!-- Words --><noscript>On</noscript>&nbsp;<canvas></canvas><SCRIPT src="a.js"></SCRIPT>'),true);
+  assert.equal(drawsOnlyByScript('\u0130\u0130'.repeat(20).replace(/^/,'<div title="')+'"></div><script>1</script><p>Words</p>'),false,'letters that grow when lowered');
+  // What the parser sees, and what it can't follow counts as something to see.
+  assert.equal(drawsOnlyByScript("<script>const s = '</script'; go()</script><h1>Hello</h1>"),false);
+  assert.equal(drawsOnlyByScript("<script>1</script><div title=Mike's><h1>Tasks</h1></div>"),false);
+  assert.equal(drawsOnlyByScript('<script>1</script><!--><h1>Tasks</h1>'),false);
+  assert.equal(drawsOnlyByScript('<script>1</script><p>< 5 ms</p>'),false);
+  assert.equal(drawsOnlyByScript('<div></div><script>draw()'),false);
+  const start=Date.now();
+  for(const bit of ['<','<script>','<!--','<div "','<script','</script']) drawsOnlyByScript(bit.repeat(500_000));
+  assert.ok(Date.now()-start<3_000);
+});
+
+test('off a Mac, show_options asks once for the first state of a page only a script draws', async (t) => {
+  t.mock.method(stills,'canDrawPages',()=>false);
+  t.mock.method(stills,'sizedPage',()=>undefined);
+  t.mock.method(stills,'quickLook',()=>undefined);
+  const {h,thread}=fixture();
+  const page=path.join(h.home,'blank.html');
+  fs.writeFileSync(page,`${SIZED.replace(/<p>.*$/s,'')}<script>document.body.append('Tasks')</script>`);
+  const input={title:'Pages',options:[{id:'A',title:'A',path:page}]};
+  const tool=buildThreadbearTools(h.runner,thread.id).find(x=>x.name==='show_options')!;
+  const first=await tool.handler(input as never,{} as never);
+  assert.equal(first.isError,true);
+  assert.match(JSON.stringify(first),/blank\.html has nothing to see until a script runs/);
+  assert.equal(h.runner.listReviews(thread.id).reviews.length,0);
+  // The same file, however it's written.
+  input.options[0]!.path=`${h.home}/./blank.html `;
+  const second=await tool.handler(input as never,{} as never);
+  assert.equal(second.isError,undefined,'one only a script can draw is meant');
+  assert.equal(h.runner.listReviews(thread.id).reviews.length,1);
+});
+
 test('show_options asks once for the page when given a picture of it', async (t) => {
   t.mock.method(stills,'sizedPage',()=>undefined);
   t.mock.method(stills,'quickLook',()=>undefined);
@@ -508,6 +548,70 @@ test('show_options asks once for the page when given a picture of it', async (t)
   const check=path.join(h.home,'mockup.check.png');
   fs.copyFileSync(path.join(h.home,'mockup.png'),check);
   assert.deepEqual(picturesOfPages({title:'T',options:[{id:'A',title:'A',path:check}]},h.home),[{picture:check,page:path.join(h.home,'mockup.html')}]);
+});
+
+const drawnAs=(problem?:PageProblem,error?:string)=>async(out:string,pages:{file:string}[])=>new Map<string,DrawnPage>(pages.map(({file},i)=>{
+  const still=path.join(out,`drawn-${i}.png`); fs.writeFileSync(still,makePng(64,40));
+  return [file,{still,...(problem?{problem}:{}),...(error?{error}:{})}];
+}));
+
+test('a review keeps the page that was drawn, with its picture, even if the file changes meanwhile', async (t) => {
+  t.mock.method(stills,'canDrawPages',()=>true);
+  const {h,thread}=fixture();
+  const page=path.join(h.home,'page.html'); fs.writeFileSync(page,'<script src="draw.js"></script>');
+  const beside=path.join(h.home,'draw.js'); fs.writeFileSync(beside,'one');
+  const quick=t.mock.method(stills,'quickLook',()=>undefined);
+  const draw=t.mock.method(stills,'drawPages',async(out:string,pages:{file:string}[])=>{ const drawn=await drawnAs()(out,pages); fs.writeFileSync(page,'changed'); fs.writeFileSync(beside,'two'); return drawn; });
+  // The same page twice: each option has a copy of its own.
+  const {review,pageProblems}=await h.runner.createDrawnReview(thread.id,{title:'Pages',options:[{id:'A',title:'A',path:page},{id:'B',title:'B',path:page}]});
+  assert.equal(pageProblems,undefined);
+  assert.equal(quick.mock.callCount(),0);
+  const kept=review.options.map((o)=>o.shots![0]!.media!.path);
+  assert.notEqual(kept[0],kept[1]);
+  for(const [i,file] of kept.entries()) {
+    assert.deepEqual([review.options[i]!.image.width,review.options[i]!.image.height],[64,40]);
+    assert.match(fs.readFileSync(file,'utf8'),/draw\.js/);
+    assert.equal(fs.readFileSync(path.join(path.dirname(file),'draw.js'),'utf8'),'one');
+  }
+  assert.equal(draw.mock.calls[0]!.arguments[1].length,1,'drawn once');
+  assert.equal(fs.existsSync(draw.mock.calls[0]!.arguments[0] as string),false,'its working folder is gone');
+});
+
+test('pages past the limit on temporary copies are kept without being drawn', async (t) => {
+  t.mock.method(stills,'canDrawPages',()=>true);
+  const before=stills.maxDrawnBytes; stills.maxDrawnBytes=1500; t.after(()=>{ stills.maxDrawnBytes=before; });
+  t.mock.method(stills,'quickLook',()=>undefined);
+  const draw=t.mock.method(stills,'drawPages',drawnAs());
+  const {h,thread}=fixture();
+  fs.writeFileSync(path.join(h.home,'big.js'),'x'.repeat(1000));
+  const options=['A','B','C'].map((id)=>{ const page=path.join(h.home,`${id}.html`); fs.writeFileSync(page,'<script src="big.js"></script>'); return {id,title:id,path:page}; });
+  const {review,pageProblems}=await h.runner.createDrawnReview(thread.id,{title:'Pages',options});
+  assert.deepEqual(pageProblems,[{option:'C',shot:1,problem:'undrawn'}]);
+  assert.equal(draw.mock.calls[0]!.arguments[1].length,2,'files beside a page count');
+  assert.equal(review.options.length,3);
+});
+
+test('the agent hears which pages came out wrong, and a review is made all the same', async (t) => {
+  t.mock.method(stills,'canDrawPages',()=>true);
+  t.mock.method(stills,'quickLook',()=>undefined);
+  const {h,thread}=fixture();
+  const page=path.join(h.home,'page.html'); fs.writeFileSync(page,'<script>nope()</script>');
+  const plain=path.join(h.home,'plain.html'); fs.writeFileSync(plain,'<p>No script</p>');
+  const handler=path.join(h.home,'handler.html'); fs.writeFileSync(handler,'<body onload="nope()">');
+  const raw={title:'Pages',options:[{id:'A',title:'A',path:page}]};
+  const draw=t.mock.method(stills,'drawPages',async()=>new Map());
+  assert.deepEqual((await h.runner.createDrawnReview(thread.id,raw)).pageProblems,[{option:'A',shot:1,problem:'undrawn'}]);
+  draw.mock.mockImplementation(async()=>{throw new Error('no WebKit')});
+  assert.equal((await h.runner.createDrawnReview(thread.id,raw)).pageProblems?.[0]?.problem,'undrawn');
+  assert.equal((await h.runner.createDrawnReview(thread.id,{title:'Plain',options:[{id:'A',title:'A',path:plain}]})).pageProblems,undefined,'Quick Look draws a page with no script right');
+  assert.equal((await h.runner.createDrawnReview(thread.id,{title:'Handler',options:[{id:'A',title:'A',path:handler}]})).pageProblems?.[0]?.problem,'undrawn','a script in an attribute');
+  draw.mock.mockImplementation(drawnAs('failed','nope is not defined'));
+  const {ThreadRouter}=await import('../../src/handover.ts');
+  const router=new ThreadRouter(h.runner,()=>undefined as never);
+  const tool=buildThreadbearTools(router,thread.id).find(x=>x.name==='show_options')!;
+  assert.match(JSON.stringify(await tool.handler(raw as never,{} as never)),/A script threw an error: A shot 1 \(nope is not defined\)\./);
+  assert.equal(pageProblemsNote(undefined),'');
+  assert.match(pageProblemsNote([{option:'A',shot:1,problem:'blank'},{option:'B',shot:2,problem:'blank'}]),/ Blank: A shot 1, B shot 2\. Unless that's how it should look, fix the page/);
 });
 
 test('a shot can be a video or an HTML page: copied with a still, and the page brings what it names', (t) => {
@@ -1183,6 +1287,11 @@ test('a message closes a review with one named question, not one put off with De
   h.runner.send(thread.id, 'They all said yes, no need to hide anyone');
   assert.equal(h.runner.getReview(thread.id, single.id).review.status, 'superseded');
   assert.equal(h.runner.getReview(thread.id, several.id).review.status, 'pending');
+  // Words alone answer one named question, as a phone sends them; not one of several.
+  const words = ask(['Faces']);
+  h.runner.respondReview(thread.id, words.id, 0, { notes: {}, reply: 'Neither, try a wider shot' });
+  assert.equal(h.runner.getReview(thread.id, words.id).review.status, 'answered');
+  assert.throws(() => h.runner.respondReview(thread.id, several.id, 0, { notes: {}, reply: 'Neither' }), /Shot/);
   h.runner.respondReview(thread.id, several.id, 0, { pickedId: 'A', notes: {}, later: ['Light'] });
   h.runner.send(thread.id, 'Carry on');
   const open = h.runner.listReviews(thread.id).reviews;

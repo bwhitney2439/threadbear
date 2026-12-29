@@ -460,7 +460,8 @@
 //    sidebar row; the exchange gives tokenSetAt; a box says a refused token
 //    (boxes:tokenRefused) and fetches the new one (boxes:boxCloudToken);
 //    otherRunnersList's box carries service, token and login. A runner
-//    offers virtual runners only on a backend of 94 or later.
+//    offers virtual runners only on a backend of 94 or later. All taken out
+//    28 Dec 2026, with 119's deleteThread and 166's `box`.
 // 95: sync:addReplyImage takes a live page, mediaType text/html (the
 //    livePages experiment, docs/live-pages-design), uploaded as plain bytes;
 //    phoneImage carries `mediaType` for a reply's media, so the phones run
@@ -957,4 +958,49 @@
 // 184: archive:liveSegments takes `newest`: of more than it gives at once,
 //    the newest rather than the oldest, and says so in its answer. A runner
 //    asks for it only of 184 or later.
-export const API_VERSION = 184;
+// 185: phone:search takes `why`, with `everywhere`: a thread with the words in
+//    a message comes with `hit`, the message's seq, a line of it, who said it
+//    and when (docs/protocol/threads.md, "Search"). Without it the answer is as
+//    before. An app sends it only to 185 or later.
+// 186: a council's models on a thread row (157) each carry `pose`, what its
+//    bear over the message box is doing. A runner sends it only to 186 or later.
+// 187: relay:queueCommand's `update` takes `permissionMode` ("full", "auto" or
+//    "ask"), alone and never with `by: "agent"`: the user changing another
+//    runner's thread's access in the main Mac's app. One not taken
+//    within ACCESS_TAKE_MS (sync.ts) fails, so none applies late. The command's `result` is { permissionMode }, what that runner
+//    applied. Sent only to 187 or later.
+// 188: Live pages on the phones. phone:livePages lists every page with a web
+//    copy (link, title, who can open it, whether it holds data, when it was
+//    saved), and phone:livePage gives one page, as sync:artifactPreview does,
+//    with the frame guard Android runs before it. An app shows its Live pages
+//    button only from 188.
+// 189: phone:respondReview's draft takes `noneFor` and `later`, the names of
+//    the questions answered None of these or Decide later. The runner says
+//    `perQuestion` on a review only to 189 or later, and an app sends them
+//    only for a review that says it.
+// 190: a hosted page's project, for the phones' Live pages list.
+//    sync:fileArtifacts sets it (each page's path hash and project id),
+//    sync:artifactsList gives it back as `projectId`, and phone:livePages
+//    gives the project's title now as `project`. A runner sends it only to
+//    190 or later; an app shows it when it's there.
+// 191: sharing a thread without its pictures. A row's `share` carries
+//    `pictures`; false, share:view gives no pictures and says so (`pictures`
+//    false, and how many each of the user's messages came with), the link's
+//    card has none and /share/image serves none. phone:share and
+//    relay:queueCommand's `share` take `pictures`, with no `access` when only
+//    that changes, and phone:share only for a row that says it: a runner from before 191 would ignore it. An app shows
+//    the switch only for those. A runner sends it only to 191 or later.
+// 192: archive:textMarks takes `since` and then gives only the marks changed
+//    from then on, and says Convex's time as `at` (docs/protocol/keys.md,
+//    "Marks"). A runner sends it only to 192 or later.
+// 193: whose Threadbear it is, for the phones: a name and a picture.
+//    phone:profile gives both (the picture as an address), and
+//    phone:setProfilePicture takes a photo this phone uploaded, or none to
+//    take the picture away. sync:profileMissing and sync:fillProfile, the
+//    owner's alone: the main Mac fills what has never been set. An app shows
+//    Change picture only from 193.
+// 194: how big the owner's cloud runner is. cloudHost:setUpCloud takes `size`
+//    (small, medium or large; none is small, as every one before was), and
+//    cloudHost:cloud says its `size`. A runner offers the choice, and sends
+//    it, only to 194 or later (CLOUD_SIZE_API_VERSION).
+export const API_VERSION = 194;

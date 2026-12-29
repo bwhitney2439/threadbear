@@ -1,8 +1,8 @@
 // Unified Desktop-faithful transcript renderer, shared by private threads
 // (App.tsx) and public shared threads (share.tsx) so both always match the
 // Mac app's look (desktop/gpui/src/rows.rs).
-import { Fragment, useMemo, useState, type ReactNode } from 'react';
-import { EditedDrafts, MessageText, Pictures, PlanCard, picturesByRow, ToolRun, Worked, type PageMessage, type Picture } from './messages';
+import { Fragment, useContext, useMemo, useState, type ReactNode } from 'react';
+import { EditedDrafts, MessageText, Pictures, PicturesHidden, PlanCard, picturesByRow, PrivatePicture, ToolRun, Worked, type PageMessage, type Picture } from './messages';
 import { splitEdited } from './draft';
 import { foldedMessage } from './folded-message';
 import { FoldedLine } from './folded-line';
@@ -35,6 +35,8 @@ export type TranscriptRowsProps = {
   // Usage): the thread as it is now and what a press does. Left out on
   // public shared pages, which have none.
   noteActions?: NoteButtonPress & { now: NoteThreadNow };
+  // The message the thread was opened at: shown whole if it's one that folds.
+  showSeq?: number;
   // On public shared links, surface pictures taken during folded work below
   // the turn's reply, preserve #turn-N anchors, and show quiet per-turn durations.
   showWorkPictures?: boolean;
@@ -65,11 +67,18 @@ export function TranscriptRows({
   review,
   reviewAt,
   noteActions,
+  showSeq,
   showWorkPictures = false,
   showTurnDurations = false,
   turnAnchors = false,
 }: TranscriptRowsProps) {
+  const picturesHidden = useContext(PicturesHidden);
   const [opened, setOpened] = useState<ReadonlySet<number>>(() => new Set());
+  const [showed, setShowed] = useState<number>();
+  if (showSeq !== showed) {
+    setShowed(showSeq);
+    if (showSeq !== undefined) setOpened(new Set(opened).add(showSeq));
+  }
   const toggleOpen = (seq: number) =>
     setOpened((was) => {
       const next = new Set(was);
@@ -108,7 +117,7 @@ export function TranscriptRows({
     }
     if (item.kind === 'gap') {
       return (
-        <div key={`g${item.gap.seq}`} id={anchorId} data-seq={item.gap.seq}>
+        <div key={`g${item.gap.seq}`} id={anchorId} className="row-gap" data-seq={item.gap.seq}>
           <NoteRow view={gapView(item.gap)} time={noteTime(item.gap.to)} />
         </div>
       );
@@ -149,6 +158,7 @@ export function TranscriptRows({
               time={noteTime(m.at)}
               buttons={noteActions ? noteButtons(view, m.seq, noteActions.now) : undefined}
               actions={noteActions}
+              show={m.seq === showSeq}
               body={() => (
                 <>
                   {words ? <MessageText text={words} pictures={inText} seq={m.seq} rows={messages} threadPath={threadPath} /> : null}
@@ -280,6 +290,13 @@ export function TranscriptRows({
               </div>
             )}
             <Pictures items={[...rowPics, ...pasted.unplaced]} />
+            {picturesHidden && m.pictures ? (
+              <div className="pictures">
+                {Array.from({ length: Math.min(m.pictures, 20) }, (_, i) => (
+                  <PrivatePicture key={i} />
+                ))}
+              </div>
+            ) : null}
           </div>
         </Fragment>
       );

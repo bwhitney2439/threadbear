@@ -359,6 +359,8 @@ export class Peers {
   private nextTry?: ReturnType<typeof setTimeout>;
   private trying = false;
   private closing = false;
+  // The threads it had as it closed (leftBehind).
+  private left = new Set<string>();
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
   // and the threads they're for.
   private deferring?: (() => void)[];
@@ -833,6 +835,12 @@ export class Peers {
     return Boolean(this.ownerOf(threadId));
   }
 
+  // Whether a draining runner had this thread when close() let go of them
+  // all: the new primary's to answer for now (THREADBEAR-3K).
+  leftBehind(threadId: string): boolean {
+    return this.left.has(threadId);
+  }
+
   // The cards (approvals, questions, secrets) still open on each draining
   // runner's threads, oldest first, with each thread read, for the sync to
   // put back on their rows
@@ -1000,7 +1008,10 @@ export class Peers {
     clearTimeout(this.nextTry);
     this.deferring = undefined;
     this.cameAcross.clear();
-    for (const p of this.peers.values()) p.client.close();
+    for (const p of this.peers.values()) {
+      for (const id of p.threads.keys()) this.left.add(id);
+      p.client.close();
+    }
     this.peers.clear();
   }
 }
@@ -1276,9 +1287,9 @@ export class ThreadRouter implements ThreadControl {
     return e ? e.call('reviews.get', {threadId, reviewId}) : this.runner.getReview(threadId, reviewId);
   }
 
-  async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): Promise<ReturnType<Runner['createReview']>> {
+  async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): ReturnType<Runner['createDrawnReview']> {
     const e = this.away(threadId);
-    return e ? e.call('reviews.create', {threadId, ...input}) : this.runner.createReview(threadId, input);
+    return e ? e.call('reviews.create', {threadId, ...input}) : this.runner.createDrawnReview(threadId, input);
   }
 
   // Only a thread's own agent makes its buttons, from its CLI on the

@@ -11,9 +11,10 @@
 // it doesn't know, a group with no clause it knows, and a group inside a
 // group. A value it doesn't know matches nothing. No React here, so the
 // tests run it bare.
-import { countFromMonday, DAY_MS, dayNumber, findPlainDay } from './days.ts';
+import { countFromMonday, DAY_MS, dayNumber, dayOfMs, findDueDay, findPlainDay, type ViewClock } from './days.ts';
 import { isToDo, type ProjectTask, type Shown } from './project-tasks.ts';
-import { GROUPS, SORTS, type TaskGroup, type TaskSort, type View } from './task-view.ts';
+import { isMenuSort, readSortedBy, type TaskSort } from './task-table.ts';
+import { GROUPS, type TaskGroup, type View } from './task-view.ts';
 
 const FIELDS = ['status', 'list', 'priority', 'due', 'project', 'tag', 'kind', 'owner', 'addedBy', 'threads', 'title', 'added', 'changed'] as const;
 export type ViewField = (typeof FIELDS)[number];
@@ -42,14 +43,11 @@ export type TaskView = {
   // Its open tasks show in the Inbox (inbox-tasks.ts) while it's `true`.
   inbox?: unknown;
   filter: { all: unknown[]; any?: unknown; [key: string]: unknown };
+  // The nearest order every app knows: readSortedBy (task-table.ts) is the one in use.
   sort?: TaskSort;
   group?: TaskGroup;
   [key: string]: unknown;
 };
-
-// When matching happens: now, and the offset from UTC that turns a time into
-// a local day, as the Mac's Clock.
-export type ViewClock = { nowMs: number; offsetMinutes: number };
 
 const PRESSING = 'pressing';
 
@@ -69,7 +67,7 @@ function readTaskView(raw: unknown): TaskView | undefined {
   const all: unknown[] = Array.isArray(filter.all) ? filter.all : [];
   const view = { ...raw, id: raw.id, name: raw.name, filter: { ...filter, all } } as TaskView;
   for (const key of ['prompt', 'builtin'] as const) if (view[key] === null) delete view[key];
-  if (!SORTS.some((s) => s.sort === raw.sort)) delete view.sort;
+  if (!isMenuSort(raw.sort)) delete view.sort;
   if (!GROUPS.some((g) => g.group === raw.group)) delete view.group;
   return view;
 }
@@ -133,26 +131,6 @@ function listClauses(view: TaskView): ViewClause[] {
 }
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-
-const dayOfMs = (ms: number, clock: ViewClock) => Math.floor((ms + clock.offsetMinutes * 60_000) / DAY_MS);
-
-// The day a task is due where the clock is, as the Mac's due_day: a time
-// with an offset (RFC 3339) is the local day it falls on, anything else the
-// day its first ten letters say.
-function findDueDay(due: string, clock: ViewClock): number | undefined {
-  const m = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?([Zz]|([+-])(\d{2}):(\d{2}))$/.exec(due);
-  if (m) {
-    const day = findPlainDay(m[1]);
-    const [h, mi, s] = [Number(m[2]), Number(m[3]), Number(m[4])];
-    if (day !== undefined && h < 24 && mi < 60 && s <= 60 && (m[6] === undefined || (Number(m[7]) < 24 && Number(m[8]) < 60))) {
-      const offset = m[6] === undefined ? 0 : (m[6] === '-' ? -1 : 1) * (Number(m[7]) * 60 + Number(m[8]));
-      const fraction = /\.(\d{1,3})/.exec(due.slice(19))?.[1] ?? '';
-      const ms = day * DAY_MS + ((h * 60 + mi - offset) * 60 + Math.min(s, 59)) * 1000 + Number(fraction.padEnd(3, '0'));
-      return dayOfMs(ms, clock);
-    }
-  }
-  return findPlainDay(due.slice(0, 10));
-}
 
 // A protocol time ("2026-12-16T01:00:00.123Z") in milliseconds, read as the
 // Mac's parse_ms reads it: the first nineteen letters as UTC, up to three
@@ -309,11 +287,6 @@ export const showsClosed = (view: TaskView) => asksFor(view, 'status', ['done', 
 // Tasks an agent or the librarian added show in a view that asks for them.
 export const showsAgentAdded = (view: TaskView) => asksFor(view, 'addedBy', ['agent', 'librarian']);
 
-// The browser's clock for matching: now, and the local offset from UTC then.
-export function getViewClock(nowMs: number): ViewClock {
-  return { nowMs, offsetMinutes: -new Date(nowMs).getTimezoneOffset() || 0 };
-}
-
 // The website's filter select (task-workspace.tsx): '' is All tasks, a
 // project's id, 'unfiled' (No project), 'tag:<tag>', and a saved view by id.
 // `views` is the synced list, undefined when there is none; with one, its
@@ -340,7 +313,7 @@ export function resolveFilter(filter: string, views: TaskView[] | undefined): st
 export function applySavedView(view: View, saved: TaskView | undefined): View {
   if (!saved) return view;
   return {
-    sort: saved.sort ?? view.sort,
+    sort: readSortedBy(saved) ?? view.sort,
     group: saved.group ?? view.group,
     show: { ...view.show, closed: view.show.closed || showsClosed(saved), agentAdded: view.show.agentAdded || showsAgentAdded(saved) },
   };

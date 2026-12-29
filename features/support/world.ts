@@ -99,6 +99,14 @@ Before(() => {
   ]) if (process.env[from]) process.env[to] = process.env[from];
 });
 
+// Older pages slow enough to leave a thread while they come in.
+Before({ tags: '@slow-pages' }, () => {
+  process.env.THREADBEAR_MOCK_EVENTS_DELAY_MS = '700';
+});
+After({ tags: '@slow-pages' }, () => {
+  delete process.env.THREADBEAR_MOCK_EVENTS_DELAY_MS;
+});
+
 // A pin request must survive other pane updates while its highlights arrive.
 Before({ tags: '@panel.requests and @highlights.pinned' }, () => {
   process.env.THREADBEAR_MOCK_HIGHLIGHTS_DELAY_MS = '5000';
@@ -160,10 +168,6 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // the driver leaves out otherwise (TB_MOCK_NO_REMOTE in gpui.ts).
   if (pickle.tags.some((t) => t.name === '@remote-threads')) process.env.TB_MOCK_REMOTE = '1';
   else delete process.env.TB_MOCK_REMOTE;
-  // Virtual runners: the mock's "Cloud (Fly)" and a thread on a box of it in
-  // each state (MOCK_VIRTUAL_RUNNERS in its server.mjs).
-  if (pickle.tags.some((t) => t.name === '@virtual-runners')) process.env.MOCK_VIRTUAL_RUNNERS = '1';
-  else delete process.env.MOCK_VIRTUAL_RUNNERS;
   // Cloud on offer in Runs on, not set up yet (MOCK_CLOUD in its server.mjs).
   if (pickle.tags.some((t) => t.name === '@cloud-start')) process.env.MOCK_CLOUD = '1';
   else delete process.env.MOCK_CLOUD;
@@ -193,7 +197,7 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  // The quilt of earned squares, off otherwise (its experiment).
+  // The quilt of earned squares, off otherwise so its notes stay out of other specs.
   if (pickle.tags.some((t) => t.name === '@quilt')) process.env.TB_MOCK_QUILT = '1';
   else delete process.env.TB_MOCK_QUILT;
   // The Live pages list: seeds the mock's made-up pages (@live-pages), or
@@ -210,8 +214,6 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The projectTasks experiment, on in the mock unless @project-tasks-off.
   if (pickle.tags.some((t) => t.name === '@task-workspace')) process.env.TB_MOCK_TASK_WORKSPACE = '1';
   else delete process.env.TB_MOCK_TASK_WORKSPACE;
-  if (pickle.tags.some((t) => t.name === '@task-ready')) process.env.TB_MOCK_TASK_READY = '1';
-  else delete process.env.TB_MOCK_TASK_READY;
   if (pickle.tags.some((t) => t.name === '@project-tasks-off')) process.env.TB_MOCK_TASKS_OFF = '1';
   else delete process.env.TB_MOCK_TASKS_OFF;
   if (pickle.tags.some((t) => t.name === '@review.tabs')) process.env.TB_MOCK_REVIEW_TABS = '1';
@@ -225,6 +227,14 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   else delete process.env.TB_MOCK_ARCHIVE;
   if (pickle.tags.some((t) => t.name === '@slow-archive')) process.env.TB_MOCK_ARCHIVE_MS = '2500';
   else delete process.env.TB_MOCK_ARCHIVE_MS;
+  // What was said in the threads, in the same search: the thread search
+  // experiment on (off, to switch on in Settings, with @said-off), its
+  // answers slow with @slow-said.
+  if (pickle.tags.some((t) => t.name === '@said')) process.env.TB_MOCK_SAID = '1';
+  else if (pickle.tags.some((t) => t.name === '@said-off')) process.env.TB_MOCK_SAID = 'off';
+  else delete process.env.TB_MOCK_SAID;
+  if (pickle.tags.some((t) => t.name === '@slow-said')) process.env.TB_MOCK_SAID_MS = '2500';
+  else delete process.env.TB_MOCK_SAID_MS;
   // Describing a thread to the librarian in Open Anything: a model to ask,
   // with the mock's canned answers (without it the mock has none), slow with @slow-ask so
   // the Looking row can be seen and Return pressed on it.

@@ -54,7 +54,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { loginShell } from './system-tools.ts';
-import { CLICKS_ONLY_NOTE, clicksOnly, IS_WINDOWS, realPathSync } from './platform.ts';
+import { isDirectory } from './fsutil.ts';
+import { looksRunnable } from './script-trust.ts';
+import { CLICKS_ONLY_NOTE, clicksOnly, IS_WINDOWS, realPath, realPathSync } from './platform.ts';
 import type { Action, Hook, ImageRef, Panel, PanelItem, PatchInfo } from './protocol.ts';
 import { LIMITS } from './protocol.ts';
 import { imageRefFor } from './media.ts';
@@ -62,7 +64,7 @@ import { FolderCache } from './folder-cache.ts';
 import { hasLineBreak, stripEnvComment } from './linear-text.ts';
 import { automaticCommand, liveCommandProblem, patchFolderOf, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
 import { folderHolding, isWorktreeJson, parseWorktreeJson, readWorktreeJsonBytes, WORKTREE_JSON_ID, worktreeJsonIn } from './worktree-json.ts';
-import { realpath, repoTop } from './module-scan.ts';
+import { realpath, repoTop, isFile } from './module-scan.ts';
 import { digestOf } from './trusted-fs.ts';
 import { patchUrl } from './patch-imports.ts';
 import { sealStartupEnv } from './startup-env.ts';
@@ -102,7 +104,9 @@ type LoadedPatch = { info: PatchInfo; panels: Panel[]; actions: Action[]; hooks:
 // branch landed by a squashed PR never counts as merged here.
 // `setupRun` and `teardownRun` are `setup` and `teardown` as they run, for
 // a patch trusted by its hash (bindAutomatic); absent, they run as written.
-type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string; heldSetup?: string };
+// `heldSetup` is a setup the runner doesn't run (platform.ts, clicksOnly): the
+// thread's agent is asked to, unless `heldProblem` says why not.
+type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string; heldSetup?: string; heldProblem?: string };
 
 // A folder of one of the thread's projects.
 export type ProjectFolder = { folder: string; projectId: string };
@@ -405,114 +409,6 @@ function patchFiles(dir: string, dirs: FolderCache): string[] {
     .map((n) => path.join(dir, n));
 }
 
-// Box mode (box-mode.ts): a repo's patch code never runs in the runner's
-// process, where a timer or a worker it starts could write behind a save's
-// copy with no process to stop. Each patch file is imported in a child
-// process of its own (patch-child.ts) that sends back what's static in it
-// (its actions, panels, hooks and worktree config, as JSON) and exits: so
-// under the spawn gate and the save's stop like any process. Its
-// functions (when, badge, label, summary, a list panel's items) aren't
-// run at all, and what has one isn't shown: a box's thread has only the
-// patches' static actions and panels.
-let isolated = false;
-export function isolatePatchCode(on = true): void {
-  isolated = on;
-}
-
-const CHILD = path.join(import.meta.dirname, 'patch-child.ts');
-const CHILD_TIMEOUT_MS = 30_000;
-
-type ChildLoad = {
-  id: string;
-  source: 'home' | 'project';
-  file: string;
-  mtimeMs: number;
-  // A trusted repo's patch: its `.threadbear` folder (real path) and
-  // version, which its imports are held to (patch-imports.ts).
-  guarded?: { dir: string; hash: string; digests?: Record<string, string> };
-};
-
-// The reply comes on a channel of its own (fd 3), one line of JSON, so
-// whatever the patch prints on stdout or stderr (thrown away) can't spoil
-// it. The loader runs in a process group of its own, and the read settles on
-// that line, the loader's exit or the timeout, never on its pipes closing,
-// which a process the patch left running could hold open for ever; then the
-// whole group is killed, with whatever the patch started in it.
-async function loadInChild(p: ChildLoad): Promise<LoadedPatch> {
-  const input = JSON.stringify({
-    id: p.id,
-    source: p.source,
-    file: p.file,
-    mtimeMs: p.mtimeMs,
-    ...(p.guarded ? { guarded: p.guarded } : {}),
-  });
-  const child = spawn(process.execPath, [CHILD], { cwd: path.dirname(p.file), detached: true, stdio: ['pipe', 'ignore', 'ignore', 'pipe'] });
-  const reply = child.stdio[3] as NodeJS.ReadableStream & { destroy(): void };
-  const end = () => {
-    try {
-      if (child.pid) process.kill(-child.pid, 'SIGKILL');
-    } catch {
-      // the group's gone already
-    }
-    child.stdin?.destroy();
-    reply.destroy();
-  };
-  try {
-    const line = await new Promise<string>((resolve, reject) => {
-      let got = '';
-      let exited = false;
-      const timer = setTimeout(() => reject(new Error(`its loader took over ${CHILD_TIMEOUT_MS / 1000} seconds`)), CHILD_TIMEOUT_MS);
-      const done = (f: () => void) => {
-        clearTimeout(timer);
-        f();
-      };
-      reply.on('data', (d: Buffer) => {
-        got += d.toString('utf8');
-        const at = got.indexOf('\n');
-        if (at >= 0) done(() => resolve(got.slice(0, at)));
-      });
-      reply.on('error', () => {});
-      child.on('error', (e) => done(() => reject(e)));
-      child.on('exit', (code) => {
-        if (exited) return;
-        exited = true;
-        // What it wrote before it exited is still on its way: a moment for it.
-        setTimeout(() => done(() => reject(new Error(`its loader exited ${code ?? 'killed'} without a reply`))), 2000).unref();
-      });
-      child.stdin!.on('error', () => {});
-      child.stdin!.end(input);
-    });
-    return JSON.parse(line) as LoadedPatch;
-  } finally {
-    end();
-  }
-}
-
-/**
- * What's static in a loaded patch: everything but what has a function (a
- * list panel, an action or panel with when, badge, label or summary),
- * which box mode never runs (patch-child.ts). Read in the process that
- * imported it, where the functions were kept aside.
- */
-export function staticPatch(loaded: LoadedPatch): LoadedPatch & { keptActionIndices?: number[] } {
-  const file = loaded.info.file ?? '';
-  const live = (x: { id: string; patch: string }) => liveFunctions.has(listKey(file, x.id.slice(x.patch.length)));
-  const keptActionIndices: number[] = [];
-  const actions: Action[] = [];
-  loaded.actions.forEach((a, i) => {
-    if (!live(a)) {
-      keptActionIndices.push(i);
-      actions.push(a);
-    }
-  });
-  return {
-    ...loaded,
-    actions,
-    panels: loaded.panels.filter((x) => x.kind !== 'list' && !live(x)),
-    keptActionIndices,
-  };
-}
-
 async function loadPatchFile(file: string, source: 'home' | 'project', cache: PatchCache, dirs: FolderCache = new FolderCache(), gate: PatchGate = TRUST_ALL): Promise<LoadedPatch> {
   const json = isWorktreeJson(file);
   const id = json ? WORKTREE_JSON_ID : path.basename(file, path.extname(file));
@@ -566,7 +462,6 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     // The query makes Node load the file again after an edit: a module URL
     // is loaded once per process.
     if (json) loaded = readWorktreeJson(id, source, file, guarded?.digests);
-    else if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
       const url = guarded ? patchUrl(file, guarded.dir, guarded.hash, guarded.digests) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
       // What automatic commands start from is the environment as it was
@@ -633,7 +528,7 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
   // patch runs by itself. Its hooks, setup and teardown go, not just their
   // bound form: one without it runs as written (runner/patches.ts).
   const quiet = Boolean(hash) && clicksOnly();
-  const skipped = quiet && (loaded.hooks.length > 0 || Boolean(loaded.worktree?.setup || loaded.worktree?.teardown));
+  const skipped = quiet && (loaded.hooks.length > 0 || Boolean(loaded.worktree?.teardown));
   const hooks: Hook[] = [];
   for (const hook of quiet ? [] : loaded.hooks) {
     const bound = automaticCommand(hook.command, folder, files, blocked);
@@ -652,9 +547,14 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
   });
   let worktree = loaded.worktree;
   if (quiet && worktree) {
-    // `heldSetup`, so a new worktree's thread is told its setup didn't run.
+    // Kept aside for the thread's agent to run (setUpWorktree). Not held to
+    // automaticCommand's rule, which is for what runs with nobody there: on
+    // Windows that refuses any script that runs npm. But a file it names has
+    // to be one that was approved: the look at what it runs stops at npm
+    // (Codex's review, 25 Dec 2026).
     const { setup, teardown: _teardown, ...rest } = worktree;
-    worktree = { ...rest, ...(setup ? { heldSetup: setup } : {}) };
+    const unseen = setup ? uncoveredFile(setup, folder, files) : undefined;
+    worktree = { ...rest, ...(setup ? { heldSetup: setup } : {}), ...(unseen ? { heldProblem: `trusting its patch doesn't cover ${unseen}. Write it as ./${unseen}, or put the steps in one script.` } : {}) };
   }
   if (worktree?.setup) {
     const bound = automaticCommand(worktree.setup, folder, files, blocked);
@@ -677,6 +577,30 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     tool: loaded.appliesTo !== undefined,
   });
   return { ...loaded, ...(skipped ? { info: { ...loaded.info, liveError: CLICKS_ONLY_NOTE } } : {}), actions, hooks, ...(worktree ? { worktree } : {}) };
+}
+
+// A script inside the repo that a command names and `files` (what was hashed)
+// doesn't have, as the command would write it from `folder`. Looked for from
+// each folder it names too (`cd web && node setup.mjs`), and as node finds
+// one (`node scripts/setup`). A data file (`cp .env.example .env`) is no
+// script, and never hashed.
+function uncoveredFile(command: string, folder: string, files: string[]): string | undefined {
+  const known = new Set(files.map((f) => realPath(f)));
+  const top = realPath(folder);
+  const quoted = [...command.matchAll(/"([^"]+)"|'([^']+)'/g)].map((m) => m[1] ?? m[2]!);
+  const words = [...new Set([...quoted, ...command.split(/[\s"'`;&|()<>=]+/)])].filter(Boolean);
+  const from = [folder, ...words.map((w) => path.resolve(folder, w)).filter((d) => isInside(d, folder) && isDirectory(d))];
+  for (const dir of from) {
+    for (const word of words) {
+      for (const ext of ['', '.js', '.mjs', '.cjs', '.ts']) {
+        const at = path.resolve(dir, word + ext);
+        if (!isFile(at) || !looksRunnable(at)) continue;
+        const real = realPath(at);
+        if (isInside(real, top) && !known.has(real)) return path.relative(folder, at).split(path.sep).join('/');
+      }
+    }
+  }
+  return undefined;
 }
 
 // Whether `key` is defined as an accessor (getter/setter) on `obj` or ANY

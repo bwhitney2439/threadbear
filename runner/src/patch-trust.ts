@@ -376,8 +376,6 @@ export class PatchTrust implements PatchTrustStore {
   private file?: string;
   private folders = new Map<string, string[]>();
   private always: string[];
-  // A box approves one patch version at a time, never a repo's future patches.
-  private readonly exactPatches: boolean;
   // Bounds the .mcp.json search (claude-trust.ts); tests set it.
   private claudeHome?: string;
   // Each patch file's hash, cached while nothing it was made from changes.
@@ -417,9 +415,8 @@ export class PatchTrust implements PatchTrustStore {
   // Home's patches folder (~/.threadbear/patches), as given (tests).
   private readonly homePatches: string;
 
-  constructor(opts: { file?: string; always?: string[]; exactPatches?: boolean; claudeHome?: string; offThread?: TrustOffThread; byContent?: boolean; homePatches?: string } = {}) {
+  constructor(opts: { file?: string; always?: string[]; claudeHome?: string; offThread?: TrustOffThread; byContent?: boolean; homePatches?: string } = {}) {
     this.file = opts.file;
-    this.exactPatches = opts.exactPatches ?? false;
     this.homePatches = path.resolve(opts.homePatches ?? path.join(os.homedir(), '.threadbear', 'patches'));
     this.byContent = opts.byContent ?? IS_WINDOWS;
     this.claudeHome = opts.claudeHome;
@@ -529,8 +526,8 @@ export class PatchTrust implements PatchTrustStore {
   // doesn't keep the next thread's setup from running (THREADBEAR-3P, 4 Dec
   // 2026). Only for a repo already trusted; a link isn't the folder. Not
   // where trust goes by what a folder holds (Windows): a fingerprint read
-  // apart from git's look can't say it was git's, and a setup doesn't run
-  // there by itself anyway. The record changes only once it's saved.
+  // apart from git's look can't say it was git's (heldWhy lets one that holds
+  // what a trusted one does through). The record changes only once it's saved.
   madeFresh(folder: string, { at, fp }: { at: number; fp: string }): void {
     if (this.byContent) return;
     let real: string;
@@ -617,8 +614,7 @@ export class PatchTrust implements PatchTrustStore {
     // Unvouched main: never clear an existing hold, and only allow through if
     // `.threadbear`'s verified fingerprint already matches a trusted version or
     // the clean main checkout's `.threadbear`.
-    const knownByStore = Boolean(rec.vouchedFps?.includes(asGit.fp) || Object.values(rec.dirs).some((d) => !d.held && d.fp === asGit.fp));
-    if (knownByStore) return;
+    if (this.knownFp(rec, asGit.fp)) return;
     if (mainFolder) {
       try {
         const st = fs.lstatSync(mainFolder);
@@ -634,6 +630,12 @@ export class PatchTrust implements PatchTrustStore {
       }
     }
     holdWith(UNVOUCHED_MAIN, asGit.fp);
+  }
+
+  // Whether `fp` is what a `.threadbear` folder of this repo held as it was
+  // trusted, or as main was landed.
+  private knownFp(rec: RepoRecord, fp: string): boolean {
+    return Boolean(rec.vouchedFps?.includes(fp)) || Object.values(rec.dirs).some((d) => !d.held && d.fp === fp);
   }
 
   unvouchedKnown(): boolean {
@@ -735,15 +737,12 @@ export class PatchTrust implements PatchTrustStore {
     if (!rec) return waits('new');
     // A repo trusted for its patches hasn't said yes to a setup of its own.
     if (isWorktreeJson(file) && !rec.worktreeJson) return waits('new');
-    if (this.exactPatches) {
-      const approved = rec.patchHashes?.[path.resolve(file)];
-      if (approved !== hash) return waits(approved ? 'changed' : 'new');
-    }
     // Trusted the old way, and this folder was there then (made before it
     // was carried over): as far as the old check would have passed.
     // A folder made since counts as a new checkout of a trusted repo only
     // once one of its folders came through that (or you trusted it again).
     if (rec.migrated && !rec.dirs[entry.dir] && (madeBefore(entry.dir, rec.at) || !Object.values(rec.dirs).some((d) => !d.held))) this.migrateDir(key, rec, entry.dir);
+    const firstSeen = this.byContent && !rec.dirs[entry.dir];
     const held = this.heldWhy(rec, entry.dir);
     if (held) return waits('changed', { note: held });
     // The scripts it runs by itself, as approved, or as a Full access
@@ -757,6 +756,14 @@ export class PatchTrust implements PatchTrustStore {
     digests[realpath(entry.root)] = entry.own;
     for (const d of deps) {
       if (d.sha256 && isInside(d.path, entry.dir)) digests[realpath(d.path)] = d.sha256;
+    }
+    // Let through for holding what a trusted folder does (heldWhy), which was
+    // read after the hash was: what was hashed has to be what it holds, or a
+    // write put back in between would load (Codex's review, 25 Dec 2026).
+    if (firstSeen) {
+      const now = folderScan(entry.dir);
+      const holds = new Map(Object.entries(now.digests).map(([p, sha]) => [realpath(p), sha]));
+      if (now.fp !== rec.dirs[entry.dir]?.fp || Object.entries(digests).some(([p, sha]) => holds.get(p) !== sha)) return waits('changed', { note: EXPOSED });
     }
     return { trusted: true, files: [...deps.map((d) => d.path), ...(entry.bins ?? [])], hash, digests, ...(entry.bins ? { bins: entry.bins } : {}), ...(entry.blocked ? { blocked: entry.blocked } : {}) };
   }
@@ -904,7 +911,10 @@ export class PatchTrust implements PatchTrustStore {
     if (this.byContent) {
       const { fp, complete } = folderScan(dir);
       if (!d) {
-        if (watch.since(rec.at)) return hold(EXPOSED);
+        // A new worktree's: holding exactly what a trusted one here does, it
+        // doesn't matter who could have written it (Gemini's review, 25 Dec
+        // 2026: any Ask thread since held every new worktree's setup).
+        if (!(complete && this.knownFp(rec, fp)) && watch.since(rec.at)) return hold(EXPOSED);
         this.repos.setDir(rec, dir, { at: rec.at, fp, seen: Date.now() });
         this.repos.save();
         return undefined;
@@ -1136,8 +1146,7 @@ export class PatchTrust implements PatchTrustStore {
       // From the start of time: the repo's other folders are looked at
       // against every window, not only those after this yes.
       const rec = this.repos.ensure(key, 0);
-      if (this.exactPatches) (rec.patchHashes ??= {})[path.resolve(file)] = entry.hash;
-      this.approveDir(rec, file, entry.dir, true, !known && !this.exactPatches);
+      this.approveDir(rec, file, entry.dir, true, !known);
     });
   }
 
@@ -1336,7 +1345,6 @@ export class PatchTrust implements PatchTrustStore {
   }
 
   trustAgentWrite(file: string, sha256: string, base: string | null, folder: string): string[] {
-    if (this.exactPatches) return [];
     const target = realpath(path.resolve(file));
     // The thread's own folder only: an agent working in one repo doesn't
     // vouch for another project's patches, or a tool patch's.
@@ -1410,7 +1418,7 @@ export class PatchTrust implements PatchTrustStore {
     this.load();
     if (this.alwaysFor(folderKey(file), file)) return true;
     const rec = this.repos.get(folderKey(file));
-    if (!rec || (this.exactPatches && rec.patchHashes?.[path.resolve(file)] !== hash)) return false;
+    if (!rec) return false;
     if (isWorktreeJson(file) && !rec.worktreeJson) return false;
     try {
       const fresh = patchHash(file);
@@ -2320,14 +2328,14 @@ export function worktreeOf(dir: string): { top: string; main: string } | undefin
   return top && main ? { top, main: realpath(main) } : undefined;
 }
 
-// The main checkout a worktree belongs to, if git really made it: its .git
-// file names `<repo>/.git/worktrees/<name>`, and that folder's `gitdir`
-// names this worktree's .git back. `top`'s own .git entry must be a plain
+// The git folder a worktree's repo keeps for all its checkouts, if git really
+// made the worktree: its .git file names `<that folder>/worktrees/<name>`, and
+// that one's `gitdir` names this worktree's .git back. `top`'s own .git entry must be a plain
 // file (never a symlink, which would read some other worktree's), and the
 // path named back must be that entry: `<top>/.git`, with only the folder
 // part's symlinks resolved. Comparing the two entries' real paths took a
 // symlinked .git as the worktree it points at (Gautam's scan, 6 Nov).
-export function mainCheckoutOf(top: string): string | undefined {
+export function worktreeCommonDir(top: string): string | undefined {
   try {
     const realTop = realPathSync(top);
     const dotGit = path.join(realTop, '.git');
@@ -2339,11 +2347,20 @@ export function mainCheckoutOf(top: string): string | undefined {
     if (path.basename(back) !== '.git' || realPathSync(path.dirname(back)) !== realTop) return undefined;
     const common = path.resolve(gitdir, readHead(path.join(gitdir, 'commondir')).trim());
     const name = path.relative(path.join(common, 'worktrees'), gitdir);
-    if (path.basename(common) !== '.git' || !name || name.startsWith('..') || name.includes(path.sep)) return undefined;
-    return path.dirname(common);
+    if (!name || name.startsWith('..') || name.includes(path.sep)) return undefined;
+    // No link in the last two parts: git goes through one, so its `../..` can
+    // be another repo altogether than the one worked out here.
+    if (realPathSync(gitdir) !== path.join(realPathSync(common), 'worktrees', name)) return undefined;
+    return common;
   } catch {
     return undefined;
   }
+}
+
+// The main checkout a worktree belongs to: the folder its repo's `.git` is in.
+export function mainCheckoutOf(top: string): string | undefined {
+  const common = worktreeCommonDir(top);
+  return common && path.basename(common) === '.git' ? path.dirname(common) : undefined;
 }
 
 // The start of a small file git writes (a .git file, a worktree's gitdir

@@ -140,7 +140,8 @@ schedule, unless `worktree: false`) gets, before its first turn starts:
 the main checkout (`<id8>` is the thread id's first 8 characters; with `keep`, a spare is reused or a new `<repo>-threads/slot-<n>` is made, which outlives the thread, as docs/thread-worktrees.md says), a `cwd`
 in the same subfolder of it, `setup` run in its root (an `action.run` with
 `trigger: "worktree.setup"`, under the first turn; a failure is shown and
-the turn goes on), and a few lines in the agent's appended system prompt
+the turn goes on; on Windows its agent is asked to run it instead, see
+"Trusting a repo's patches"), and a few lines in the agent's appended system prompt
 saying where it is and that `tb land` puts it on main. If the worktree
 can't be made (a leftover folder or branch of that name, no checkout on
 `main`), a `system.note` says why and the thread starts in the folder
@@ -275,15 +276,18 @@ message, so a later return to the thread still shows the handoff.
 
 The desktop app's Browser panel (`desktop/gpui/src/agent_browser.rs`) uses BrowserBear's existing private Unix socket
 (`~/Library/Application Support/BrowserBear/browserbear.sock`). It lists the
-pages a thread is using, each with a still and a Show window button. It doesn't
-stream pages or send input to them (since 8 Nov 2026): the page is used in its
-own real window, in the agents' browser (Helium) or in one of the user's Chrome
-profiles.
+pages a thread is using, each with a still and, when the page has a window, a
+Show window button. It doesn't stream pages or send input to them (since 8 Nov
+2026): the page is used in its own real window, in one of the user's Chrome
+profiles or in the agents' browser (Helium) when that has windows.
 
 - `panelState` reports connected Chrome profiles and the pages in them that
   ordinary BrowserBear commands associated with threads. Pages in the agents'
   browser come from `agent/tabs.json` in BrowserBear's folder, which also names
   the browser (`browser`).
+- A page with `windowless: true` has no window to bring forward (the agents'
+  browser runs without any unless `browserbear agent-window on`), so its row has
+  no Show window. False or missing, as from an older BrowserBear, keeps it.
 - `{cmd:"panelStill",thread,args:{tab,profile,width}}` returns
   `{data,at}`: a small base64 JPEG of the page, or `data: null` when there's
   none just now. BrowserBear refreshes it at most every 3 s in the agents'
