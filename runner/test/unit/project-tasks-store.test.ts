@@ -135,10 +135,6 @@ function make(opts: { source?: () => TasksSource | undefined; home?: string; on?
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 5));
-// For what a busy machine can take longer over than settle.
-async function until(f: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !f(); i++) await settle();
-}
 
 // Ready tasks (taken out 27 Dec 2026) kept hints in tasks.json under `ready`
 // and dismissed them with tasks.update's `dismissReady`.
