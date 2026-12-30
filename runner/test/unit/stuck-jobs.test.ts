@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { makeHarness } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
 import { onlyOnWindows } from '../helpers/platform.ts';
@@ -10,6 +12,7 @@ import {
   cpuTime,
   isCliFor,
   parseLsof,
+  parseWhere,
   parsePs,
   waitsOnUserMs,
   isHostRun,
@@ -651,6 +654,51 @@ async function looks(each: BackgroundShell[][]) {
 
 const looked = (procs: [pid: number, cpu: number, command: string][]) => seen('q1', procs);
 const toldAfter = (shells: BackgroundShell[]) => looks(shells.map((shell) => [shell]));
+
+test('a quiet child writing its own log counts until 30 minutes after its last write', async () => {
+  const { h, probe, jobs, thread, s } = setUp();
+  s.out({ kind: 'tasks', tasks: [waiter] });
+  s.result('completed');
+  const start = h.clock.now();
+  probe.files.set('b1', { startedAt: start, lastOutputAt: start });
+  const log = path.join(h.home, 'progress.log');
+  fs.writeFileSync(log, 'working');
+  const written = new Date(start + 34 * MIN);
+  fs.utimesSync(log, written, written);
+  const shell = seen('b1', [[1, 0, 'bash'], [2, 0.1, 'expect'], [3, 0, 'sleep 15']]);
+  shell.processes![1].files = [log];
+  probe.shellsBySession.set(session(h), [shell]);
+  for (const minutes of [35, 40, 63, 64]) {
+    if (minutes === 63) shell.processes![1].files = [path.join(h.home, 'missing')];
+    h.clock.advance(start + minutes * MIN - h.clock.now());
+    await jobs.sweep();
+    assert.equal(nudges(h, thread.id).length, minutes === 64 ? 1 : 0, 'minute ' + minutes);
+  }
+});
+
+test('the output file identifies the task even with a separate writable log and a busy input', () => {
+  const files = 'p7\nf1\naw\ntREG\nn/tmp/job.output\nf2\naw\ntCHR\nn/dev/null\nf3\nar\ntREG\nn/tmp/input\nf4\nau\ntREG\nn/tmp/cache\nf5\naw\ntREG\nn/tmp/progress.log\n';
+  assert.equal(parseLsof(files).get(7), '/tmp/job.output');
+  assert.deepEqual(parseWhere(files, true).get(7)?.files, ['/tmp/job.output', '/tmp/progress.log']);
+});
+
+test('a background wait gets its stated time from the job start, bounded even with new sleeps', async () => {
+  for (const [timeout, end, command] of [[45, 45, 'sleep 20'], [720, 120, 'sleep 20'], [120, 40, 'python']] as const) {
+    const { h, probe, jobs, thread, s } = setUp();
+    Object.assign(s, { shellTimeoutMs: (id: string) => id === 'b1' ? timeout * MIN : undefined });
+    s.out({ kind: 'tasks', tasks: [waiter] });
+    s.result('completed');
+    const start = h.clock.now();
+    probe.files.set('b1', { startedAt: start, lastOutputAt: start });
+    const sid = session(h);
+    for (let minute = 35; minute <= end; minute += 5) {
+      probe.shellsBySession.set(sid, [seen('b1', [[1, 0, 'zsh night.sh'], [minute, 0, command]])]);
+      h.clock.advance(start + minute * MIN - h.clock.now());
+      await jobs.sweep();
+      assert.equal(nudges(h, thread.id).length, minute === end ? 1 : 0, command + ' at ' + minute);
+    }
+  }
+});
 
 // A finished process takes its CPU out of the total, so a test run with a
 // process per file looked idle, or less than idle, while it worked.

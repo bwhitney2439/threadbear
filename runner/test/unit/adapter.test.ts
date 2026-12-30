@@ -1474,6 +1474,17 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
   }
 });
 
+test('an explicit background Bash timeout follows its task even if the list arrives first', async () => {
+  const { session, state } = start([], { permissionMode: 'full' });
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'b1', tool_input: { command: './night.sh', run_in_background: true, timeout: 7200000 } });
+  await state.frame!({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'wait', task_type: 'local_bash' }] });
+  await state.frame!({ type: 'system', subtype: 'task_started', task_id: 'wait', tool_use_id: 'b1', task_type: 'local_bash' });
+  assert.equal(session.shellTimeoutMs?.('wait'), 7200000);
+  assert.equal(session.shellTimeoutMs?.('other'), undefined);
+  state.close!();
+});
+
 test("watching the session's own background job is refused while it runs, but not a sub-agent's call", async () => {
   const { state } = start([], { permissionMode: 'full' });
   const hook = state.options.hooks.PreToolUse[0].hooks[0];

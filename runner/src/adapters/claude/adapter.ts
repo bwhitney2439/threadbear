@@ -627,6 +627,8 @@ type WaitingCard = { toolUseId: string; queued: QueuedCall[]; grants: Map<string
 // blocked it (8 Nov 2026), so this says whose decision it was.
 const QUEUED_DENIED = 'The user said no to this call on its permission card. It is their decision, not an error or a hook failing, so don\'t retry it: ask them how to proceed.';
 
+type ShellCall = { files: string[]; timeoutMs?: number };
+
 class ClaudeSession implements AgentSession {
   private opts: StartSessionOptions;
   private sink: SessionSink;
@@ -1208,29 +1210,32 @@ class ClaudeSession implements AgentSession {
 
   // The jobs this CLI runs in the background, with the files their commands
   // write, for onWaitLoop. A command's files are noted as it's called
-  // (shellFiles, by tool call), as the CLI's own events carry only its
-  // description. The CLI sends its whole list at each change.
+  // (shellCalls, by tool call), along with any explicit background timeout
+  // for the stuck-job check. The CLI sends its whole list at each change.
   private readonly ownJobs = new Map<string, OwnJob>();
-  private readonly shellFiles = new Map<string, string[]>();
-  private readonly taskFiles = new Map<string, string[]>();
+  private readonly shellCalls = new Map<string, ShellCall>();
+  private readonly taskCalls = new Map<string, ShellCall>();
+  shellTimeoutMs(taskId: string): number | undefined {
+    return this.taskCalls.get(taskId)?.timeoutMs;
+  }
   private noteOwnJobs(msg: unknown): void {
     const m = msg as { type?: string; subtype?: string; task_id?: unknown; tool_use_id?: unknown; tasks?: unknown };
     if (m.type !== 'system') return;
     if (m.subtype === 'task_started' && typeof m.task_id === 'string' && typeof m.tool_use_id === 'string') {
-      const files = this.shellFiles.get(m.tool_use_id);
-      if (!files) return;
-      this.taskFiles.set(m.task_id, files);
+      const call = this.shellCalls.get(m.tool_use_id);
+      if (!call) return;
+      this.taskCalls.set(m.task_id, call);
       // The oldest go, but never one still running.
-      if (this.taskFiles.size > 200) for (const id of this.taskFiles.keys()) {
-        if (this.taskFiles.size <= 200) break;
-        if (id !== m.task_id && !this.ownJobs.has(id)) this.taskFiles.delete(id);
+      if (this.taskCalls.size > 200) for (const id of this.taskCalls.keys()) {
+        if (this.taskCalls.size <= 200) break;
+        if (id !== m.task_id && !this.ownJobs.has(id)) this.taskCalls.delete(id);
       }
       const job = this.ownJobs.get(m.task_id);
-      if (job) job.files = files;
+      if (job) job.files = call.files;
     } else if (m.subtype === 'background_tasks_changed' && Array.isArray(m.tasks)) {
       this.ownJobs.clear();
       for (const t of m.tasks as { task_id?: unknown; ambient?: unknown }[]) {
-        if (typeof t.task_id === 'string' && t.task_id && !t.ambient) this.ownJobs.set(t.task_id, { id: t.task_id, files: this.taskFiles.get(t.task_id) ?? [] });
+        if (typeof t.task_id === 'string' && t.task_id && !t.ambient) this.ownJobs.set(t.task_id, { id: t.task_id, files: this.taskCalls.get(t.task_id)?.files ?? [] });
       }
     }
   }
@@ -1245,8 +1250,9 @@ class ClaudeSession implements AgentSession {
     const why = denyWaitLoop(call.tool_name, args, call.agent_id ? [] : [...this.ownJobs.values()]);
     if (!why && call.tool_name === 'Bash' && typeof call.tool_use_id === 'string' && typeof args.command === 'string') {
       const files = outputFiles(args.command);
-      if (files.length) this.shellFiles.set(call.tool_use_id, files);
-      while (this.shellFiles.size > 200) this.shellFiles.delete(this.shellFiles.keys().next().value!);
+      const timeoutMs = args.run_in_background === true && typeof args.timeout === 'number' && Number.isFinite(args.timeout) && args.timeout > 0 ? args.timeout : undefined;
+      if (files.length || timeoutMs) this.shellCalls.set(call.tool_use_id, { files, timeoutMs });
+      while (this.shellCalls.size > 200) this.shellCalls.delete(this.shellCalls.keys().next().value!);
     }
     return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
   }

@@ -39,6 +39,7 @@ export const SWEEP_MS = 5 * 60_000;
 export const QUIET_MS = 30 * 60_000;
 // A shell that used less CPU than this between two looks is idle.
 const IDLE_CPU_SECONDS = 2;
+const MAX_SLEEP_MS = 2 * 60 * 60_000;
 
 type IdleBackground = { threadId: string; sessionId: string; tasks: BackgroundTask[] };
 
@@ -50,8 +51,8 @@ export type TaskFile = { startedAt: number; lastOutputAt: number };
 // `processes` are everything under it, with full command lines and when
 // each started, for telling a wait on Mike apart.
 export type BackgroundShell = { taskId?: string; cpuSeconds: number; commands: string[]; processes?: ShellProcess[] };
-// Only when asked for (`where`, for job-state.ts): the ordinary files its
-// output goes to, whether it goes into a pipe, and its folder.
+// Ordinary files it writes to. For job-state.ts, just stdout/stderr,
+// whether stdout goes into a pipe, and its folder.
 export type ShellProcess = { command: string; startedAt: number; pid?: number; cpuSeconds?: number } & Partial<Where>;
 type Where = { files: string[]; piped: boolean; cwd?: string };
 
@@ -230,6 +231,23 @@ function onlySleeps(shell: BackgroundShell): boolean {
   return shell.commands.includes('sleep') && shell.commands.every((c) => c === 'sleep' || SHELL_NAMES.has(c.replace(/^-/, '')));
 }
 
+// A program can keep stdout silent while writing a log on another fd
+// (expect's log_file, for example). Only the timestamp matters here.
+async function lastWrite(shell: BackgroundShell, clock: Clock): Promise<number> {
+  const files = new Set(shell.processes?.flatMap((p) => p.files ?? []));
+  let latest = 0;
+  for (const file of [...files].slice(0, 8)) {
+    try {
+      const stat = await fs.promises.lstat(file);
+      // A write during ps/lsof counts too. A future date can't buy time.
+      if (stat.isFile() && stat.mtimeMs <= clock.now()) latest = Math.max(latest, stat.mtimeMs);
+    } catch {
+      // Rotated or inaccessible: no evidence of progress.
+    }
+  }
+  return latest;
+}
+
 export interface Probe {
   taskFile(sessionId: string, taskId: string): Promise<TaskFile | undefined>;
   shells(sessionIds: string[]): Promise<Map<string, BackgroundShell[]>>;
@@ -259,8 +277,8 @@ export class StuckJobs {
   private probe: Probe;
   private timer?: TimerHandle;
   private sweeping = false;
-  // What each judged shell had used at the last look, by thread/task.
-  private cpu = new Map<string, CpuLook>();
+  // Its CPU and last observed log write, even if it closed the file since.
+  private activity = new Map<string, CpuLook & { writtenAt: number }>();
   // The same for every shell of a session looked at, by session then task or
   // pid, to see which of a waiting job's neighbours are working.
   private beside = new Map<string, Map<string, CpuLook>>();
@@ -319,7 +337,7 @@ export class StuckJobs {
     const threads = host.idleBackground();
     const saved = this.read();
     const live = new Set(threads.flatMap((t) => t.tasks.map((task) => key(t.threadId, task.id))));
-    for (const k of this.cpu.keys()) if (!live.has(k)) this.cpu.delete(k);
+    for (const k of this.activity.keys()) if (!live.has(k)) this.activity.delete(k);
     for (const k of this.waitDeadline.keys()) if (!live.has(k)) this.waitDeadline.delete(k);
     for (const k of this.landingSince.keys()) if (!live.has(k)) this.landingSince.delete(k);
     for (const k of this.lineSince.keys()) if (!live.has(k)) this.lineSince.delete(k);
@@ -327,7 +345,7 @@ export class StuckJobs {
     for (const [k, at] of Object.entries(saved.nudged)) if (now - Date.parse(at) < NUDGE_MEMORY_MS) nudged[k] = at;
 
     // Jobs that have been going and quiet long enough, before any ps.
-    const quiet = new Map<string, { thread: IdleBackground; task: BackgroundTask; minutes: number }[]>();
+    const quiet = new Map<string, { thread: IdleBackground; task: BackgroundTask; startedAt: number }[]>();
     for (const thread of threads) {
       for (const task of thread.tasks) {
         // Monitors sit quiet by design; other kinds leave no file to judge.
@@ -336,7 +354,7 @@ export class StuckJobs {
         const file = await this.probe.taskFile(thread.sessionId, task.id);
         if (!file || now - file.startedAt < QUIET_MS || now - file.lastOutputAt < QUIET_MS) continue;
         const list = quiet.get(thread.sessionId) ?? [];
-        list.push({ thread, task, minutes: Math.round((now - file.startedAt) / 60_000) });
+        list.push({ thread, task, startedAt: file.startedAt });
         quiet.set(thread.sessionId, list);
       }
     }
@@ -375,7 +393,7 @@ export class StuckJobs {
         if (before && worked(before, look)) working.add(sh);
       }
       this.beside.set(sessionId, looks);
-      for (const { thread, task, minutes } of list) {
+      for (const { thread, task, startedAt } of list) {
         const k = key(thread.threadId, task.id);
         // Another shell's landing still within its time: this job may only
         // be waiting for it (a loop polling its log, a sub-agent waiting on
@@ -412,12 +430,17 @@ export class StuckJobs {
             this.waitDeadline.set(k, deadline);
             if (now < deadline) continue;
           }
-          const before = this.cpu.get(k);
+          const before = this.activity.get(k);
           const look = cpuLook(shell);
-          this.cpu.set(k, look);
+          const writtenAt = Math.max(before?.writtenAt ?? 0, await lastWrite(shell, clock));
+          this.activity.set(k, { ...look, writtenAt });
           // Two looks are needed to see how much CPU it's using.
-          if (before === undefined || worked(before, look)) continue;
-          if (onlySleeps(shell) && [...working].some((sh) => sh !== shell)) {
+          if (before === undefined || worked(before, look) || now - writtenAt < QUIET_MS) continue;
+          // A script polling for a quiet machine can look just like an
+          // endless loop. Only an explicit limit buys time, from job start.
+          const sleeping = onlySleeps(shell);
+          if (sleeping && task.timeoutMs && now - startedAt < Math.min(task.timeoutMs, MAX_SLEEP_MS)) continue;
+          if (sleeping && [...working].some((sh) => sh !== shell)) {
             const since = this.lineSince.get(k) ?? now;
             this.lineSince.set(k, since);
             if (now < since + LAND_WAIT_MS) continue;
@@ -425,7 +448,7 @@ export class StuckJobs {
           commands = shell.commands;
         }
         const l = stuck.get(thread.threadId) ?? [];
-        l.push({ task, minutes, commands });
+        l.push({ task, minutes: Math.round((now - startedAt) / 60_000), commands });
         stuck.set(thread.threadId, l);
       }
     }
@@ -480,7 +503,7 @@ function message(jobs: Stuck[]): string {
 }
 
 // The real look at the Mac: output files under /tmp/claude-<uid>, one ps
-// for the process tree and one lsof for the shells' stdout. All async, so
+// for the process tree and one lsof for its output files. All async, so
 // a busy Mac never stalls the runner.
 export function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)): Omit<Probe, 'shells'> & {
   taskPath(sessionId: string, taskId: string): string | undefined;
@@ -543,11 +566,13 @@ export function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() 
         // so a shell straight under the CLI without the snapshot counts too.
         roots.set(sessionId, (kids.get(cli.pid) ?? []).filter((p) => p.command.includes('/shell-snapshots/snapshot-') || SHELL_NAMES.has(commandName(p.command))));
       }
-      const pids = [...roots.values()].flat().map((p) => p.pid);
+      const pids = [...roots.values()].flat().flatMap((s) => subtree(s, kids)).map((p) => p.pid);
       // lsof exits 1 when some pid has gone; what it printed still counts.
-      const stdout = pids.length ? parseLsof(await run('lsof', ['-a', '-p', pids.join(','), '-d', '1', '-Fpn', '-n', '-P'], true)) : new Map<number, string>();
-      const under = opts?.where ? [...roots.values()].flat().flatMap((s) => subtree(s, kids)).map((p) => p.pid) : [];
-      const where = under.length ? parseWhere(await run('lsof', ['-a', '-p', under.join(','), '-d', 'cwd,1,2', '-Fpftn', '-n', '-P'], true)) : undefined;
+      // Only job-state reads tails, and only for stdout and stderr.
+      const fds = opts?.where ? 'cwd,1,2' : '1-255';
+      const files = pids.length ? await run('lsof', ['-a', '-p', pids.join(','), '-d', fds, '-Fpfatn', '-n', '-P'], true) : '';
+      const stdout = parseLsof(files);
+      const where = parseWhere(files, !opts?.where);
       for (const [sessionId, shells] of roots) {
         out.set(
           sessionId,
@@ -558,7 +583,7 @@ export function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() 
               taskId: name?.endsWith('.output') ? path.basename(name, '.output') : undefined,
               cpuSeconds: tree.reduce((sum, p) => sum + p.cpuSeconds, 0),
               commands: tree.map((p) => commandName(p.command)),
-              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000, pid: p.pid, cpuSeconds: p.cpuSeconds, ...where?.get(p.pid) })),
+              processes: tree.map((p) => ({ command: p.command, startedAt: lookedAt - p.ageSeconds * 1000, pid: p.pid, cpuSeconds: p.cpuSeconds, ...where.get(p.pid) })),
             };
           }),
         );
@@ -599,29 +624,35 @@ export function isCliFor(command: string, sessionId: string): boolean {
 export function parseLsof(text: string): Map<number, string> {
   const out = new Map<number, string>();
   let pid = 0;
+  let stdout = false;
   for (const line of text.split('\n')) {
     if (line.startsWith('p')) pid = Number(line.slice(1));
-    else if (line.startsWith('n') && pid) out.set(pid, line.slice(1));
+    else if (line.startsWith('f')) stdout = line === 'f1';
+    else if (line.startsWith('n') && pid && stdout) out.set(pid, line.slice(1));
   }
   return out;
 }
 
-// lsof -Fpftn: each process's p line, then f (cwd, 1, 2), t and n for each file.
-export function parseWhere(text: string): Map<number, Where> {
+// lsof -Fpfatn: each process's p line, then fd, access, type and name.
+export function parseWhere(text: string, writersOnly = false): Map<number, Where> {
   const out = new Map<number, Where>();
   let at: Where | undefined;
   let fd = '';
   let type = '';
+  let access = '';
   for (const line of text.split('\n')) {
     const value = line.slice(1);
     if (line.startsWith('p')) out.set(Number(value), (at = { files: [], piped: false }));
-    else if (line.startsWith('f')) fd = value;
+    else if (line.startsWith('f')) {
+      fd = value;
+      access = type = '';
+    } else if (line.startsWith('a')) access = value;
     else if (line.startsWith('t')) {
       type = value;
       if (at && fd === '1' && (type === 'PIPE' || type === 'FIFO')) at.piped = true;
     } else if (line.startsWith('n') && at) {
       if (fd === 'cwd') at.cwd = value;
-      else if (type === 'REG' && !at.files.includes(value)) at.files.push(value);
+      else if (type === 'REG' && (!writersOnly || access === 'w') && !at.files.includes(value)) at.files.push(value);
     }
   }
   return out;

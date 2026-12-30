@@ -1540,6 +1540,11 @@ only needs to wait for something (a merge, CI, another thread) is stopped
 from doing it with a background job, and uses a scheduled check instead,
 so its thread can still hibernate. Codex threads aren't checked for this.
 
+If a Claude background job goes quiet for half an hour, Threadbear can
+wake the agent to check on it. For a shell job it looks for CPU use and
+recent writes to logs the job still has open. A job that's only sleeping
+gets up to the time the agent specified when starting it, capped at two hours.
+
 You can also ask a thread to do it to itself ("hibernate this until
 Thursday", "archive this when you're done"). It finishes its reply first,
 then goes, with a note in the thread saying when it'll be back. A time

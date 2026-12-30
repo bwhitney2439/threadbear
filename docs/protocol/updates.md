@@ -775,7 +775,13 @@ process ends (a test run has one per file); what those that ended had
 used counts too. The
 shells are found under the thread's CLI (the process whose arguments
 carry `--resume=<session>` or `--session-id=<session>`) and matched to
-their jobs by the output file on their stdout. Monitors are left alone;
+their jobs by the output file on their stdout. A recent write to a
+separate log counts too. For a quiet shell the runner checks modification
+times of up to eight regular files open for writing in its process tree
+(including logs on descriptors other than stdout and stderr). A file
+last seen being written counts for the same 30 minutes even if closed
+since. A file opened and closed between looks can be missed.
+Monitors are left alone;
 they sit quiet by design. So is a shell running a command that waits on
 Mike: a `browserbear handoff … --wait` (or `--until-url`,
 `--until-text`) process under it, read from ps's full command lines the
@@ -807,7 +813,10 @@ sleeps (nothing under it but shells and a `sleep`) is left alone while
 another shell of the same thread is working, for three hours at most from
 when that was first seen: it may be a script of the thread's own waiting
 its turn behind that one, which `ps` can't tell from a loop that never
-ends. Once nothing else works, it's judged as usual. Codex's background terminals leave no files,
+ends. A shell that only sleeps also gets up to the explicit timeout of
+its background Bash call, capped at two hours from the job's start.
+Starting a new sleep doesn't extend it. A timeout alone doesn't excuse
+a stalled program. Codex's background terminals leave no files,
 so Codex threads aren't looked at.
 
 The thread gets one message from the runner (origin `runner`) listing

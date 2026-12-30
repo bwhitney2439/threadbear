@@ -177,7 +177,7 @@ export type AgentWrite = { path: string; sha256: string; base: string | null };
 
 // A background shell or subagent the CLI reports. `type` is the CLI's own
 // name for it (Claude: local_bash, local_agent, ...), `kind` the protocol's.
-export type BackgroundTask = { id: string; type: string; kind: BackgroundKind; description: string };
+export type BackgroundTask = { id: string; type: string; kind: BackgroundKind; description: string; timeoutMs?: number };
 
 export type SubagentUpdate = {
   id: string;
@@ -288,6 +288,9 @@ export class SessionNetworkError extends Error {
 }
 
 export interface AgentSession {
+  // The timeout requested for a background Bash call, once the CLI has
+  // linked the tool call to a task (which may be after it listed the job).
+  shellTimeoutMs?(taskId: string): number | undefined;
   // Starts a turn, or, sent while one runs, goes into it (steering): the
   // CLI then lists it in TurnResult.answered or counts it in queuedTurns.
   send(input: UserInput): void;

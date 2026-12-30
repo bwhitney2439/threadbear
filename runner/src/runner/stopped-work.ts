@@ -126,7 +126,12 @@ export const stoppedWorkPart = {
     for (const { rec, rt } of this.threads.values()) {
       if (rt.deleted || rec.archivedAt || rec.provider !== 'claude' || !rec.nativeSessionId || !rt.session) continue;
       if (rt.turn || rt.wakeTimer || rec.status !== 'idle' || !rt.tasks.length) continue;
-      out.push({ threadId: rec.id, sessionId: rec.nativeSessionId, tasks: rt.tasks });
+      const session = rt.session;
+      const tasks = rt.tasks.map((task) => {
+        const timeoutMs = task.kind === 'shell' && session.shellTimeoutMs?.(task.id);
+        return timeoutMs ? { ...task, timeoutMs } : task;
+      });
+      out.push({ threadId: rec.id, sessionId: rec.nativeSessionId, tasks });
     }
     return out;
   },

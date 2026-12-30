@@ -1323,6 +1323,14 @@ output cannot renew image work. Rejected oversized output imports no images.
   default mode) that asks before rebuilding them; never again after that.
   What it did and what you dismissed are in `runner/swift-changes.json` in
   the data folder. In Mike's own copy it finds nothing.
+- **Stuck background jobs** (`runner/src/stuck-jobs.ts`): every five minutes
+  on Mac and Linux the runner checks the output times of idle Claude threads'
+  background jobs. After half an hour of silence it uses `ps` and `lsof`
+  to check the processes and their output files. It checks modification
+  times for up to eight regular files per shell open for writing only
+  (descriptors 1 through 255, including child processes). This check reads
+  no log contents. The separate job status check (`runner/src/job-state.ts`)
+  can read the last 4 KB of the task output and files on stdout and stderr.
 - **CLI updates** (`runner/src/updates/`): it checks Claude Code hourly and its own
   Codex every five minutes. Both install automatically by default. Claude Code is the one
   at `~/.local/bin/claude`, else the first `claude` on the runner's PATH
