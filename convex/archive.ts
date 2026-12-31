@@ -11,7 +11,7 @@
 // at its real size (at least MIN_TEXT_CHARGE) against the archive's own
 // allowance and the deployment's cap (archiveFiles.ts), and deleted if
 // nothing names it within a day. A runner key
-// uploads only once the owner allows it (allowTextUploads).
+// uploads only once its runner's user switched that on (archiveFiles.ts allowArchive).
 //
 // The files are never handed out by link: nothing here returns one.
 import { ConvexError, v, type Infer } from 'convex/values';
@@ -110,7 +110,7 @@ export const textUploadUrl = mutation({
     await actAs(ctx, caller, runnerId);
     if (bytes !== undefined && !(Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= MAX_RUNNER_UPLOAD_BYTES)) throw new ConvexError({ kind: 'badArgs', message: `a file's size, at most ${MAX_RUNNER_UPLOAD_BYTES} bytes` });
     const charged = await chargedFor(ctx, caller, runnerId);
-    if (charged && (await archiveUsageRow(ctx, runnerId))?.allowed !== true) throw forbidden('upload archive text until the main Mac allows it for this runner');
+    if (charged && (await archiveUsageRow(ctx, runnerId))?.allowed !== true) throw forbidden('upload archive text until Thread search is turned on by its user there');
     const again = resend !== undefined && (await isResend(ctx, runnerId, resend.threadId, resend.toSeq));
     if (!(await archiveRoom(ctx, runnerId, textCharge(bytes ?? 0), charged, 1, again))) throw later("The archive's text is at its limit (or this runner's allowance); no new text uploads for now.");
     return newTicket(ctx, caller, runnerId, await ticketGate(ctx, runnerId), { kind: 'text', ...(again ? { resend: { threadId: resend.threadId, toSeq: resend.toSeq } } : {}) });
@@ -169,7 +169,7 @@ export const indexUploadUrl = mutation({
     if (!PUT_ID.test(put)) throw new ConvexError({ kind: 'badArgs', message: "a put's name, 1 to 64 letters, digits, - and _" });
     const ids = [...new Set(replaces)].sort();
     const charged = await chargedFor(ctx, caller, runnerId);
-    if (charged && (await archiveUsageRow(ctx, runnerId))?.allowed !== true) throw forbidden('upload archive index parts until the main Mac allows it for this runner');
+    if (charged && (await archiveUsageRow(ctx, runnerId))?.allowed !== true) throw forbidden('upload archive index parts until Thread search is turned on by its user there');
     const gate = await ticketGate(ctx, runnerId);
     const staging = await stagingOf(ctx, runnerId);
     // A record whose tickets have all lapsed, with no part stored, binds
@@ -520,7 +520,7 @@ async function checkPut(ctx: QueryCtx | MutationCtx, a: PutArgs): Promise<Checke
   if (live.length > MAX_REPLACES) return refuse('tooMany', `more than ${MAX_REPLACES} live segments start in the span`);
   if (!sameIds(live.map((s) => s._id).sort(), ids)) return refuse('stale', 'replaces is not the live segments starting in the span now');
   if (await chargedFor(ctx, caller, runnerId)) {
-    if ((await archiveUsageRow(ctx, runnerId))?.allowed !== true) return refuse('forbidden', 'put archive index segments until the main Mac allows it for this runner');
+    if ((await archiveUsageRow(ctx, runnerId))?.allowed !== true) return refuse('forbidden', 'put archive index segments until Thread search is turned on by its user there');
     if (Math.max(span.t0, span.t1 ?? 0) > Date.now() + AHEAD_MS) return refuse('badArgs', 'the span is in the future');
   }
   if (segment) {
@@ -776,8 +776,8 @@ export const indexReport = mutation({
  * Searches the archive's text over the computers asked for: the likeliest
  * events (30 at most), each as Convex holds it now, and what it may have
  * missed (docs/protocol/keys.md, "Searching the archive"). The owner's; and,
- * for its agents, a runner key's that the owner lets search (API 182,
- * allowSearch), else `searchOff`. Thrown: `rateLimited`, when searches have read all they may this
+ * for its agents, a runner key's while Thread search is on at that computer
+ * (archiveSearch.ts maySearch), else `searchOff`. Thrown: `rateLimited`, when searches have read all they may this
  * hour or day (archiveSearch.ts SEARCH_BUDGET); `badArgs`.
  */
 export const search = action({
@@ -810,7 +810,7 @@ export const readText = action({
  * The other active computers, and which of them share anything to search
  * (API 181): what a runner whose agents may search asks now and then, so a
  * search made while none does makes no call. Names and that, and no more;
- * `notLet` alone to one the owner hasn't let search.
+ * `notLet` alone to one that may not search (maySearch).
  */
 export const others = query({
   args: { key: v.string(), runnerId: v.string() },
@@ -1217,43 +1217,6 @@ export const textUsage = query({
   },
 });
 
-/** The owner lets a runner on a key of its own upload archive text (up to RUNNER_ARCHIVE_BYTES), or stops it. */
-export const allowTextUploads = mutation({
-  args: { key: v.string(), runnerId: v.string(), allowed: v.boolean() },
-  returns: v.null(),
-  handler: async (ctx, { key, runnerId, allowed }) => {
-    await runnerAuth(ctx, key, 'allowTextUploads');
-    checkRunnerId(runnerId);
-    const row = await archiveUsageRow(ctx, runnerId);
-    if (row) await ctx.db.patch('archiveUsage', row._id, { allowed });
-    else await ctx.db.insert('archiveUsage', { runnerId, bytes: 0, files: 0, allowed });
-    if (!allowed) await forgetReport(ctx, runnerId);
-    return null;
-  },
-});
-
-/**
- * The owner lets another runner's agents search and read what every other
- * computer shares (API 182), or stops them, whether it shares its own or not.
- * Its key's: gone once that's replaced or revoked (clearArchiveAllowed).
- */
-export const allowSearch = mutation({
-  args: { key: v.string(), runnerId: v.string(), allowed: v.boolean() },
-  returns: v.null(),
-  handler: async (ctx, { key, runnerId, allowed }) => {
-    await runnerAuth(ctx, key, 'allowSearch');
-    checkRunnerId(runnerId);
-    const state = await sharesByLeave(ctx, runnerId);
-    if (!state) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} isn't another runner with a key of its own (tb runner list shows them), so it has no such switch.` });
-    // Never left waiting there for a later key.
-    if (allowed && state !== 'live') throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId}'s key is revoked: give it a new one first.` });
-    const row = await archiveUsageRow(ctx, runnerId);
-    if (row) await ctx.db.patch('archiveUsage', row._id, { searches: allowed });
-    else if (allowed) await ctx.db.insert('archiveUsage', { runnerId, bytes: 0, files: 0, searches: true });
-    return null;
-  },
-});
-
 const archiveSaid = v.object({ at: v.number(), says: v.union(v.literal('off'), v.literal('reading'), v.literal('unsure'), v.literal('all'), v.literal('some')), threads: v.number(), gaps: v.number(), more: v.optional(v.literal(true)) });
 
 // What a runner last said of its part of the index, in a word and counts: never a thread's id or name.
@@ -1267,27 +1230,26 @@ function saidOf(r: Doc<'archiveReports'> | null): Infer<typeof archiveSaid> | nu
   return { at: r.at, says: threads || gaps || more.more ? 'some' : 'all', threads, gaps, ...more };
 }
 
-// The runners the owner's switch is for: on a key of their own, or on one
+// The runners `tb runner archive` is for: on a key of their own, or on one
 // once and still holding something. Not the main Mac's own.
-async function sharesByLeave(ctx: QueryCtx | MutationCtx, runnerId: string): Promise<'live' | 'revoked' | null> {
+async function keyedState(ctx: QueryCtx | MutationCtx, runnerId: string): Promise<'live' | 'revoked' | null> {
   if (await ctx.db.query('ownerRunnerIds').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first()) return null;
   if (await hasLiveKey(ctx, runnerId)) return 'live';
   return (await ctx.db.query('runnerKeys').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first()) ? 'revoked' : null;
 }
 
 /**
- * Each other runner's switch to share its archive (allowTextUploads), what
+ * Each other runner's archive: whether its text is taken (`shares`), what
  * it holds here of its allowance, what it last said of it, and how many
  * threads came to it in a move (`movedIn`, up to 21), as what those had before
  * may not be found (API 180): of those Convex has a mark of, so not one it has
- * sent nothing of since. `searches`: whether its agents may search the
- * others (allowSearch, API 182); `used`: what its key has searched and read
- * today. One whose key is revoked is listed while it
+ * sent nothing of since. `used`: what its key has searched and read today;
+ * `noSearch`: an earlier no to that still stands (maySearch). One whose key is revoked is listed while it
  * still holds something, to be cleared.
  */
 export const listRunnerArchives = query({
   args: { key: v.string() },
-  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), live: v.boolean(), shares: v.boolean(), searches: v.boolean(), used: usedToday, textBytes: v.number(), indexBytes: v.number(), files: v.number(), allowance: v.number(), movedIn: v.number(), said: v.union(v.null(), archiveSaid), there: v.optional(v.union(v.literal('off'), v.literal('here'), v.literal('shared'))) })),
+  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), live: v.boolean(), shares: v.boolean(), noSearch: v.optional(v.literal(true)), used: usedToday, textBytes: v.number(), indexBytes: v.number(), files: v.number(), allowance: v.number(), movedIn: v.number(), said: v.union(v.null(), archiveSaid), there: v.optional(v.union(v.literal('off'), v.literal('here'), v.literal('shared'))) })),
   handler: async (ctx, { key }) => {
     await runnerAuth(ctx, key, 'listRunnerArchives');
     const names = new Map<string, string>();
@@ -1298,14 +1260,14 @@ export const listRunnerArchives = query({
     }
     const out = [];
     for (const [runnerId, given] of names) {
-      const state = await sharesByLeave(ctx, runnerId);
+      const state = await keyedState(ctx, runnerId);
       if (!state) continue;
       const usage = await archiveUsageRow(ctx, runnerId);
       const held = { textBytes: usage?.bytes ?? 0, indexBytes: usage?.indexBytes ?? 0, files: (usage?.files ?? 0) + (usage?.indexFiles ?? 0) };
       if (state === 'revoked' && !held.files) continue;
       const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
       const movedIn = (await ctx.db.query('archiveMarks').withIndex('by_moved', (q) => q.eq('movedTo', runnerId)).take(21)).length;
-      out.push({ runnerId, name: row?.name ?? given, live: state === 'live', shares: state === 'live' && usage?.allowed === true, searches: state === 'live' && usage?.searches === true, used: await usedBy(ctx, keyOf.get(runnerId) ?? '', Date.now()), ...held, allowance: RUNNER_ARCHIVE_BYTES, movedIn, said: saidOf(await archiveReport(ctx, runnerId)), ...(row?.threadSearch ? { there: row.threadSearch } : {}) });
+      out.push({ runnerId, name: row?.name ?? given, live: state === 'live', shares: state === 'live' && usage?.allowed === true, ...(usage?.searches === false ? { noSearch: true as const } : {}), used: await usedBy(ctx, keyOf.get(runnerId) ?? '', Date.now()), ...held, allowance: RUNNER_ARCHIVE_BYTES, movedIn, said: saidOf(await archiveReport(ctx, runnerId)), ...(row?.threadSearch ? { there: row.threadSearch } : {}) });
     }
     return out;
   },
@@ -1314,10 +1276,11 @@ export const listRunnerArchives = query({
 /**
  * Takes out one runner's archive and nothing else (API 180): its text, index,
  * marks, upload tickets and report. Its threads, messages, schedules and key
- * stay. A batch a call, till `done`; each switches its sharing off first, so
+ * stay. Refused while it's sending (195), as it would only send it all again.
+ * A batch a call, till `done`; from the first its text isn't taken, so
  * nothing of it is shown or added meanwhile, however long until the next.
  * Text of threads that are another runner's by now stays, that runner's.
- * Shared again, its runner sends its threads from the start, but for what one
+ * Switched on again there, its runner sends its threads from the start, but for what one
  * moved to it had before: that's never its to send (archiveFiles.ts rehomeText).
  */
 export const clearRunnerArchive = mutation({
@@ -1326,16 +1289,19 @@ export const clearRunnerArchive = mutation({
   handler: async (ctx, { key, runnerId }) => {
     await runnerAuth(ctx, key, 'clearRunnerArchive');
     checkRunnerId(runnerId);
-    if (!(await sharesByLeave(ctx, runnerId))) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} isn't another runner with a key of its own (tb runner list shows them), so its archive isn't cleared on its own.` });
+    const state = await keyedState(ctx, runnerId);
+    if (!state) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} isn't another runner with a key of its own (tb runner list shows them), so its archive isn't cleared on its own.` });
     const was = await archiveUsageRow(ctx, runnerId);
+    const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+    if (state === 'live' && was?.allowed && row?.threadSearch === 'shared') throw new ConvexError({ kind: 'badArgs', message: `Thread search is on at ${row.name}, so it would send its threads again. Turn it off there first, or revoke its key if that computer is gone, and clear it a minute later.` });
     // Each call takes something its runner may think is here still: said each
-    // time (`taken`), so one cut off half way and shared again is asked about
+    // time (`taken`), so one cut off half way and switched on again is asked about
     // before anything goes, and a report made on what it knew before says so
     // and names no thread made private (`all`), without this keeping any
     // thread's id.
     if (was) {
       const taken = (was.taken ?? 0) + 1;
-      await ctx.db.patch('archiveUsage', was._id, { allowed: false, taken, unnamed: { ids: [], all: taken } });
+      await ctx.db.patch('archiveUsage', was._id, { allowed: undefined, taken, unnamed: { ids: [], all: taken } });
     }
     await forgetReport(ctx, runnerId);
     if (!(await endArchive(ctx, runnerId, Date.now(), PURGE_BATCH, true))) return { done: false };

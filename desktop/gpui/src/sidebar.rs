@@ -594,6 +594,8 @@ pub(crate) enum MenuAction {
     /// The header's ... menu (header.rs).
     CopyTranscript,
     OpenOnWeb,
+    /// What the thread's folder, or the open project's, would run of its own.
+    SetupHooks,
     ThreadProject {
         thread: String,
         add: Option<String>,
@@ -1737,6 +1739,7 @@ impl Threadbear {
             }
             MenuAction::Section(action) => return self.run_section_action(action, cx),
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
+            MenuAction::SetupHooks => return self.show_pane(crate::shell::SETUP_HOOKS, cx),
             MenuAction::ProjectTask(action) => {
                 return self.run_project_task_menu(action, window, cx)
             }
@@ -1841,6 +1844,7 @@ impl Threadbear {
             | MenuAction::EditLeftBar
             | MenuAction::Section(_)
             | MenuAction::Project(_)
+            | MenuAction::SetupHooks
             | MenuAction::ProjectTask(_) => {}
         }
         cx.notify();
@@ -2587,17 +2591,11 @@ impl Threadbear {
         } else {
             let visible_count = sections
                 .iter()
-                .filter(|s| !(s.rows.is_empty() && (s.key != "inbox" || searching)))
-                .filter(|s| searching || self.section_shows(s.key))
+                .filter(|s| self.section_drawn(s, searching))
                 .count();
             let draggable = !searching && visible_count > 1;
             for section in sections.iter() {
-                // Empty sections other than Inbox are left out, and Inbox too
-                // while searching (`ThreadSection`).
-                if section.rows.is_empty() && (section.key != "inbox" || searching) {
-                    continue;
-                }
-                if !searching && !self.section_shows(section.key) {
+                if !self.section_drawn(section, searching) {
                     continue;
                 }
                 let folded = !searching && (self.folded.contains(section.key) || drag_active);
@@ -2621,7 +2619,9 @@ impl Threadbear {
                     self.render_heading(
                         section.key,
                         section.title,
-                        total + tasks.len(),
+                        self.plugin_sections
+                            .count(section.key)
+                            .unwrap_or(total + tasks.len()),
                         folded,
                         searching,
                         draggable,
@@ -2652,6 +2652,9 @@ impl Threadbear {
                     body.child(glided)
                 };
                 for (key, row) in self.render_inbox_tasks(tasks, &p, cx) {
+                    body = place(key, row, body);
+                }
+                for (key, row) in self.render_plugin_rows(section.key, &p, cx) {
                     body = place(key, row, body);
                 }
                 let groups = (section.key == "inbox").then(|| self.shown_inbox_groups(cx, now));
@@ -3183,6 +3186,10 @@ impl Threadbear {
         self.notify_threads_panel(cx);
     }
 
+    pub(crate) fn sidebar_at_top(&self) -> bool {
+        f32::from(self.sidebar.scroll.offset().y) > -1.
+    }
+
     /// Which open section header should pin to the top of the sidebar right now.
     fn sticky_section_for(
         &self,
@@ -3202,7 +3209,7 @@ impl Threadbear {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let symbol = section_symbol(sticky.key);
+        let symbol = self.symbol_of_section(sticky.key);
         let title = SharedString::from(sticky.title);
         let key = sticky.key;
         let (fg, secondary, faint) = (p.fg, p.secondary, p.faint);
@@ -3340,16 +3347,22 @@ impl Threadbear {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let symbol = section_symbol(key);
-        let trailing = (key == "inbox" && !drag_active).then(|| {
-            h_flex()
-                .flex_none()
-                .items_start()
-                .gap(px(6.))
-                .child(self.render_group_button(p, cx))
-                .child(self.render_sort_button(p, cx))
-                .into_any_element()
-        });
+        let symbol = self.symbol_of_section(key);
+        let trailing = if drag_active {
+            None
+        } else if key == "inbox" {
+            Some(
+                h_flex()
+                    .flex_none()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(self.render_group_button(p, cx))
+                    .child(self.render_sort_button(p, cx))
+                    .into_any_element(),
+            )
+        } else {
+            self.render_section_mark(key, p, cx)
+        };
         let drag = draggable.then_some(HeadingDrag {
             surface: DragSurface::Threads,
             key,
@@ -3463,9 +3476,10 @@ impl Threadbear {
         let hover_group = group.clone();
         let title = SharedString::from(title.to_owned());
         // Inbox keeps its count beside the title. Other sections show it
-        // at the far end of the divider only while folded.
+        // at the far end of the divider only while folded, a plugin's always.
+        let always = crate::plugin_sections::always_counts(key);
         let count_line = style::natural_line(style::size::SIDEBAR_META);
-        let count_el = (key != "inbox" && folded && count > 0).then(|| {
+        let count_el = (key != "inbox" && (folded || always) && count > 0).then(|| {
             crate::row_motion::rolling(
                 &format!("heading-{key}"),
                 count,
@@ -3512,7 +3526,14 @@ impl Threadbear {
                 style::group_hover_text(
                     div()
                         .id(SharedString::from(format!("heading-title-{key}")))
-                        .flex_none()
+                        // A plugin's title is as long as it likes.
+                        .map(|d| {
+                            if always {
+                                d.min_w_0().truncate()
+                            } else {
+                                d.flex_none()
+                            }
+                        })
                         .text_size(px(style::size::SIDEBAR_HEADING))
                         .line_height(px(16.))
                         .font_semibold()
@@ -4721,8 +4742,7 @@ impl Threadbear {
         let searching = !self.search.read(cx).value().trim().is_empty();
         let mut heading_order: Vec<(&'static str, &'static str, bool)> = shown
             .iter()
-            .filter(|s| !(s.rows.is_empty() && (s.key != "inbox" || searching)))
-            .filter(|s| searching || self.section_shows(s.key))
+            .filter(|s| self.section_drawn(s, searching))
             .map(|s| {
                 let rendered_folded = !searching && (self.folded.contains(s.key) || drag_active);
                 (s.key, s.title, rendered_folded)
@@ -4850,10 +4870,17 @@ impl Threadbear {
         let sections: Vec<Value> = shown
             .iter()
             .filter(|s| searching || self.section_shows(s.key))
+            // The others are here empty too, a plugin's only where it's drawn.
+            .filter(|s| self.plugin_sections.get(s.key).is_none() || self.section_drawn(s, searching))
             .map(|s| {
                 let tasks: &[Value] = if s.key == "inbox" { &tasks } else { &[] };
                 let folded = self.folded.contains(s.key) || (!searching && drag_active);
-                let count = (s.key == "inbox" || (!searching && folded && !s.rows.is_empty())).then_some(s.rows.len() + tasks.len());
+                let plugin = self.plugin_section_dump(s.key);
+                let count = if plugin.is_some() {
+                    self.plugin_sections.count(s.key).filter(|n| *n > 0)
+                } else {
+                    (s.key == "inbox" || (!searching && folded && !s.rows.is_empty())).then_some(s.rows.len() + tasks.len())
+                };
                 let drawn = (s.key == "archived")
                     .then(|| rows::archive_rows(s.rows.len(), self.sidebar.archive_limit, searching).0);
                 let threads: Vec<Value> = s
@@ -4871,7 +4898,7 @@ impl Threadbear {
                         v
                     })
                     .collect();
-                json!({ "name": s.title, "collapsed": folded, "count": count, "shown": drawn, "threads": threads, "tasks": tasks })
+                json!({ "name": s.title, "collapsed": folded, "count": count, "shown": drawn, "threads": threads, "tasks": tasks, "plugin": plugin })
             })
             .collect();
         let sticky_section = sticky.map(|s| s.title);
@@ -4889,7 +4916,7 @@ impl Threadbear {
             .iter()
             .map(|g| json!({ "title": g.title, "count": g.len, "folded": !self.sidebar.open_groups.contains(&self.group_fold_key(g)) }))
             .collect();
-        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key(DragSurface::Threads), "stickySection": sticky_section, "scrollTop": scroll_top })
+        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key(DragSurface::Threads), "stickySection": sticky_section, "scrollTop": scroll_top, "moving": !self.sidebar.folding.is_empty() || self.sidebar.motion.moving() })
     }
 
     /// `row` as `dump` shows the open thread (`selection`).
@@ -5884,7 +5911,7 @@ pub(crate) fn automation(
             // An inbox heading, as clicking it does. The Rust app's section keys
             // are the Swift enum's raw values.
             let section = cmd["section"].as_str().unwrap_or("");
-            let key: &'static str = ["starred", "inbox", "running", "hibernating", "archived"].into_iter().find(|k| *k == section).ok_or_else(|| format!("section must be one of starred, inbox, running, hibernating, archived, not {section:?}"))?;
+            let key = app.read(cx).section_named(section).ok_or_else(|| format!("section must be starred, inbox, running, hibernating, archived or a plugin's title, not {section:?}"))?;
             app.update(cx, |t, cx| {
                 t.set_section_folded(key, name == "collapse", false, cx);
                 cx.notify();
@@ -6032,6 +6059,13 @@ pub(crate) fn automation(
                         // fold on those Macs (23 Nov).
                         let threads = Some(app.read(cx).sidebar.scroll.clone());
                         let usage = Some(app.read(cx).usage.scroll.clone());
+                        // Posting a comment scrolls to the bottom, which can
+                        // put the folded changes above the drawer viewport.
+                        let tasks = &app.read(cx).tasks;
+                        let drawer = tasks
+                            .active_drawer
+                            .as_ref()
+                            .map(|_| tasks.drawer_scroll.clone());
                         let scrolls = app
                             .read(cx)
                             .side
@@ -6039,6 +6073,7 @@ pub(crate) fn automation(
                             .prs
                             .shown_scroll()
                             .into_iter()
+                            .chain(drawer)
                             .chain(crate::activity_panels::panel_scrolls())
                             .chain(recipes)
                             .chain(usage)
@@ -6103,9 +6138,12 @@ pub(crate) fn automation(
         // its tip. As the Swift app's: `right` right-clicks (a left click otherwise,
         // the sort button's) and `ticks` puts "[x] " before a ticked line.
         "realMenu" => {
-            let prefix = cmd["tipPrefix"]
-                .as_str()
-                .ok_or("realMenu here takes tipPrefix")?;
+            // By its element's id where others on screen are called the same.
+            let (id, prefix) = (cmd["id"].as_str(), cmd["tipPrefix"].as_str());
+            let named = id
+                .or(prefix)
+                .ok_or("realMenu here takes tipPrefix or id")?
+                .to_owned();
             let button = if cmd["right"].as_bool() == Some(true) {
                 MouseButton::Right
             } else {
@@ -6114,19 +6152,26 @@ pub(crate) fn automation(
             // A click through real events and hit testing, as a person's
             // goes, on the control whose tooltip starts with this.
             window.render_frame(cx);
-            let Some(row) = window
-                .elements()
-                .into_iter()
-                .filter(|e| e.visible() && e.label().is_some_and(|l| l.starts_with(prefix)))
-                .next_back()
-            else {
-                return Err(format!("no row with the tip {prefix:?} on screen"));
+            let row = if id.is_some() {
+                window
+                    .try_find(SharedString::from(named.clone()))
+                    .filter(|e| e.visible())
+            } else {
+                window
+                    .elements()
+                    .into_iter()
+                    .filter(|e| e.visible() && e.label().is_some_and(|l| l.starts_with(&*named)))
+                    .next_back()
+            };
+            let Some(row) = row else {
+                return Err(format!("nothing called {named:?} on screen"));
             };
             let at = row.visible_bounds().center();
             window.pointer_move(at, None, cx);
             window.pointer_down(at, button, cx);
             window.pointer_up(at, button, cx);
             let ticks = cmd["ticks"].as_bool() == Some(true);
+            let details = cmd["details"].as_bool() == Some(true);
             let titles: Vec<String> = app
                 .read(cx)
                 .sidebar
@@ -6136,9 +6181,12 @@ pub(crate) fn automation(
                 .filter(|r| !r.separator)
                 .map(|r| {
                     format!(
-                        "{}{}{}",
+                        "{}{}{}{}",
                         if ticks && r.checked { "[x] " } else { "" },
                         r.title,
+                        (r.detail.as_ref().filter(|_| details))
+                            .map(|d| format!(": {d}"))
+                            .unwrap_or_default(),
                         if r.children.is_empty() { "" } else { " >" }
                     )
                 })

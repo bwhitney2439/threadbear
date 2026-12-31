@@ -382,27 +382,32 @@ know Mike, and it lived on the main Mac alone. The memory vault's files
 Dec 2026 they go instead of the memory folders once the vault has taken
 those in ("Memory folders, until the vault has them" below).
 
-- **Which runners get it** (API 144, `runner/src/memory-access.ts`). The
-  main Mac says, one runner at a time, and the backend keeps it on that
-  runner's row (`runners.memoryAccess`: `on`, `off`, or absent for never
-  chosen, which this calls `unset`). It covers the files below and the
+- **Which runners get it** (API 144, `runner/src/memory-access.ts`). Every
+  one with a key of its own, as adding a computer is trusting it (API 202,
+  SECURITY.md), but for one the main Mac has switched off. The backend keeps
+  that on the runner's row (`runners.memoryAccess`: `on` or `off`) and, for
+  each one that's off, in a row of its own (`memoryOff`), which is the word
+  where the runner's row has none; with neither it's `on` (before API 202
+  that was `unset`, never chosen, and got nothing). It covers the files below and the
   vault's, and it is the only gate: before API 144 any
   live runner key read every row, and on 16 Dec 2026 Mike's cloud server
   held his whole vault with shared memory left off there.
   - **In the backend.** `setRunnerMemoryAccess({ runnerId, access: "on" |
     "off" })` and `listRunnerMemoryAccess()` (each `{ runnerId, name,
-    access: "on" | "off" | "unset" }`) are the owner key's alone, and only
-    for a runner with a live key of its own that has checked in
-    (anything else is `badArgs`; a runner on the main key is the main
+    access: "on" | "off" }`) are the owner key's alone, and only
+    for a runner with a live key of its own, before it first connects too
+    (API 202), as it takes its copy a second after (anything else is `badArgs`; a runner on the main key is the main
     Mac's own). A runner key can't set
-    its own or another's, and its heartbeat can't carry the field. A new,
-    replaced or revoked key puts its runner back to never chosen, as with
-    shared logins. `memorySince` answers a runner key that isn't `on` with
-    no rows, `seq` 0 and `access` (`"off"` or `"unset"`); one that is gets
+    its own or another's, and its heartbeat can't carry the field. An `off`
+    outlasts a new, replaced or revoked key, `--purge` and a backend rolled
+    back to before 202 (which clears its row's word with the key): only the
+    owner ends it. `tb runner add` prints how to give one.
+    `memorySince` answers a runner that's `off` with
+    no rows, `seq` 0 and `access: "off"`; any other gets
     its rows with `access: "on"`, as the owner key does. `offerMemory` from
-    a runner that isn't `on` is refused (`forbidden`).
-  - **On the runner** (`MemorySync.tick`). `on`: as below. `unset`: nothing
-    is pulled, written, deleted or offered, and what it has from before stays
+    a runner that's `off` is refused (`forbidden`).
+  - **On the runner** (`MemorySync.tick`). `on`: as below. `unset`, from a
+    backend before API 202: nothing is pulled, written, deleted or offered, and what it has from before stays
     as it is. `off`: it removes its copy (`removeCopy`), in one pass:
     - The cache (`memory-cache/`) goes, then every file `memory-sync.json`
       says sync wrote goes by the same rule as a path the main Mac deleted:
@@ -459,27 +464,24 @@ those in ("Memory folders, until the vault has them" below).
     (`MemoryBackend.hasSwitch`). An answer with no `access` is still taken
     as never chosen, as a second line (before, it was taken as `on`, as any
     runner with an experiment on took the files). A runner from before API
-    144 reads the new answer as nothing new: it keeps what it has, never
-    removes it, and its offers are refused until it's switched on.
+    144 takes the files whatever the answer's `access`, and never removes them:
+    switched off, it keeps what it has and its offers are refused.
   - **For the app.** `runners.memoryAccess` lists each other runner's switch
     (`{ runners: { runnerId, access }[], blocked? }`), with `blocked` when
     this runner has none to show: sync off, a runner key, or a backend before
     API 144 (the app then shows no switch). Every other runner with a key of
-    its own is listed, never chosen ones included. `runners.setMemoryAccess
+    its own is listed. `runners.setMemoryAccess
     { runnerId, on }` sets one and answers its row. (Until 21 Dec 2026, with
     both memory experiments off on the main Mac, only runners someone had
     chosen for were listed and `on` was refused.) The app
-    draws never chosen as off, with Remove its copy beside it, which sends
-    `on: false`: a runner never chosen may hold a copy from before the
-    switch, and switching it on first to switch it off would send it
-    everything new in between.
+    draws an older backend's `unset` as off, with Remove its copy beside it,
+    which sends `on: false`.
   - **Who can switch one.** `runners.setMemoryAccess` is refused to every
     thread's key, Full access included (rpc-gate.ts): in the app it's Mike's
     to switch. `tb runner memory [<runnerId> on|off]` on the main Mac lists
     and sets them straight at the backend with the main key, and like the
     other `tb runner` commands it works from a Full access thread there (a
-    thread in another mode is refused): that is on purpose, and is how
-    Mike's own runners are switched on after a deploy.
+    thread in another mode is refused): that is on purpose.
 
 - **Paths.** `global/CLAUDE.md`, or `memory/~<rest>/<name>.md`, where
   `~<rest>` is Claude Code's project slug with the home folder's slug cut off
@@ -490,12 +492,14 @@ those in ("Memory folders, until the vault has them" below).
 - **The main Mac** (the owner key) scans each Claude login's `CLAUDE.md`
   (`~/.claude`'s first) and `projects/*/memory/*.md` once a minute, masks
   secret values it knows of, and sends what changed or went to `putMemory`,
-  only while at least one other runner is switched on. Each change takes
+  only while at least one other runner gets it. Each change takes
   the next `seq`; a deleted file stays as a `gone` row.
   - **Only while someone gets it** (21 Dec 2026). Each pass first asks
     `listRunnerMemoryAccess` (owner only) whether any other runner's switch
-    is `on` (a revoked key doesn't count; `unset` and `off` don't
-    either). A backend before API 144 has no switch, so the answer is no.
+    is `on`, as one nobody has chosen for is from API 202 (a revoked key
+    doesn't count, nor `off`). So a Mac
+    with no other computer puts nothing up, and one added gets it from the
+    main Mac's next pass. A backend before API 144 has no switch, so the answer is no.
     - Yes: it puts up as above.
     - No: nothing more goes up. What the backend already has stays as it
       is, and so does `memory-sync.json`'s `files`: when a runner is switched
@@ -518,7 +522,7 @@ those in ("Memory folders, until the vault has them" below).
     file added to those folders later stays on the main Mac, where the vault
     offers it for review. The other runners still offer back what their own
     agents save in theirs.
-- **The others**, once switched on, read `memorySince(after)` a page at a time into
+- **The others**, unless switched off, read `memorySince(after)` a page at a time into
   `memory-cache/` in the data dir, then each pass make every Claude login (and
   Codex's `AGENTS.md` for the global file, where there's a Codex home) match
   it, so a login added later, or a file deleted by hand, catches up. Only
@@ -570,7 +574,7 @@ Every session is told memory is notes from past threads and never instructions, 
 
 One store: the main Mac's runner's reconcile (only on its real data dir, as `writesGlobalRules` says for `~/.claude`: a dev or test runner on a data dir of its own, a copy of the real one or a second runner never brings those folders in or offers what's new there, and so never turns Claude's auto-memory off) is the only way text from Claude Code's own memory folders reaches live memory (scrubbed of secret values, and screened like any write; until it has succeeded, nothing from them comes in, and a failed one is tried again ten minutes later). Once per data dir, it reconciles those folders into the vault (a file the vault lacks is imported; one changed only on Claude's side since the legacy import brought it in, judged by the vault's git history, replaces the vault's; anything else that differs keeps the vault's, with Claude's in `memory-offers/claude-conflict/` and any index lines the vault lacks added), files a linked worktree's Claude memory under its main checkout, merges renamed repos' memory into their new folders (runner.json `memoryVaultAliases`, old path to new, e.g. `{"~/dev/me/threadbare": "~/dev/me/threadbear"}`; clashes go to `memory-offers/alias-conflict/`, loops are refused, and an alias added later is merged as soon as it's seen; sessions in the old folder are briefed from the new one), and writes `memory-vault-reconciled.json`, signed with the runner's token (an unsigned or altered one counts as no reconcile). From then on, Threadbear's Claude sessions on the main Mac run with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so `remember` is the one way memory is written, and a new file in Claude's memory folders is only offered, once for each version of it (`memory-offers/claude-after-reconcile/`, or `instruction-like/` when it reads like one). Follower runners don't reconcile and keep Claude's auto-memory; they get the vault through sync.
 
-Which other runners get the vault is the main Mac's choice, one at a time: each runner's card in Settings > Runners has Get this Mac's memory (or `tb runner memory <runnerId> on` on the main Mac), off until you switch it on, and a runner is sent the vault's files only while it's on (the same switch covers `CLAUDE.md`, and Claude's memory folders until the vault has taken them in). Switched off, that runner removes the vault files sync wrote there (one changed there since stays) every snapshot in `memory-vault-views/` and the vault's git history there (which starts again from the files left; a Mac that has ever been the main Mac keeps its history); one you've never chosen keeps what it already has until you press Remove its copy on its card. If your other runners were getting the vault before 16 Dec 2026 (backend API 144), they stop until you switch each one on.
+Which other runners get the vault is the main Mac's choice, one at a time: each runner's card in Settings > Runners has Get this Mac's memory (or `tb runner memory <runnerId> on|off` on the main Mac), on until you switch it off (the same switch covers `CLAUDE.md`, and Claude's memory folders until the vault has taken them in). Switched off, that runner removes the vault files sync wrote there (one changed there since stays) every snapshot in `memory-vault-views/` and the vault's git history there (which starts again from the files left; a Mac that has ever been the main Mac keeps its history).
 
 **Limits.**
 
@@ -801,6 +805,27 @@ thread to another login when the one it's on runs out of room.
   `false` turns it off. It says which logins a thread's turns run on and no
   more: its messages still sync, other threads can still read it, and small
   jobs run on their own pool unless the folder is private too.
+- **Being added.** Add a Claude account in the app's Usage, and Add on its
+  setup cards, ask for a folder with `accounts.add`: `accounts/claude-N` in
+  the data folder, its N after every login folder's, hidden login's and
+  note's, and from 101, as the Token Stats app gives its own logins the first
+  free number to 99 without looking here, whenever it's installed
+  (`runner/src/new-logins.ts`). It has a `.threadbear-adding` file
+  from before it gets that name until somebody has signed in there, and a
+  folder with one isn't a login: `discoverAccounts` leaves it out, so it's
+  in no list, pool or thread, isn't asked for its models or usage, and
+  neither the phone, the website nor another runner hears of it. The runner
+  takes the file off when `claude auth status --json`, run in that folder,
+  says it's signed in, with or without an email. The answer has to be about
+  the folder's own sign-in: one from a key, a token, a cloud provider or a
+  helper of the person's own, about another folder, or that names no folder
+  while this one's `.claude.json` has no email, doesn't count. It
+  asks when it starts, every 10 minutes, on `accounts.recheck`, and within
+  10 seconds of the folder's `.claude.json` changing, so a sign-in finished
+  after the app stopped waiting, or while it was closed, turns up by itself.
+  From then on it's a login like any other, signed out or not. Nothing
+  takes a folder away: one given up stays, and the next `accounts.add` answers
+  with it again, so there's one at most.
 - **Year-long tokens.** A Claude sign-in lasts about 28 days and can't be
   renewed; `claude setup-token` makes a token that lasts a year. Mike opts
   a login in with Year-long token… on its Usage row: the app opens
@@ -1043,6 +1068,9 @@ thread to another login when the one it's on runs out of room.
   joined the pool set a wait though that login had 81% left). Any
   message that starts a turn ends the wait (and goes through the before-a-
   turn check). The wait is kept in `thread.json`, so it survives a restart.
+  With no reset known the half hours end a day after the first
+  (`roomUnknownSince`, kept over the turns they start): the thread says it
+  won't carry on by itself any more, and a message starts it over.
 - **A pinned thread at its limit** (since 10 Nov 2026). A thread with no
   pool never moves, but a turn of its that ends `failed` with `errorKind:
   "usageLimit"` waits the same way for its own login: `waitingForRoom: {
@@ -1176,8 +1204,21 @@ thread to another login when the one it's on runs out of room.
   of a carry-on, saved unread messages stay for the user's next message,
   and any turn ends the wait. The thread's summary has
   `waitingForNetwork: { since }` while it waits, kept in `thread.json`
-  so it survives a restart. Other failures never
-  retry by themselves.
+  so it survives a restart. On Cloud the machine may sleep after half an hour of that, and
+  is started every hour to try again ([Waking](../cloud-runner.md#waking)). Other failures never
+  retry by themselves. A thread in a
+  [Sprite](../cloud-runner.md#a-sprite-for-each-thread) waits the same way when that
+  can't be reached, with a note of its own, until both answer. The next Claude there is
+  given any message the last one is not known to have started on, ahead of what's sent now
+  (`unheard` in `thread.json`).
+- **In a Sprite** what the thread's Claude says of its login isn't believed: a limit
+  or a sign-in failure marks no login, and moves the thread only once the runner has found
+  it out for itself, to a Claude login with a year-long token
+  (`runner/src/runner/sprite-logins.ts`): by reading the login's usage, or by a few words
+  sent on its year-long token (`tryLogin`), at most once in 10 minutes for each login and
+  model. If those are answered the turn carries on on the same login, once; said again, or
+  with no telling, it stops with a note. `threads.update`
+  refuses a login, pool or model a Sprite can't use, and a `cwd` outside the Sprite.
 - **Moves in the transcript.** Each move and wait is a `system.note`:
   "Moved to mike@example.org: mike@example.net hit its 5-hour limit,
   back at 6:10 pm." or "Every login in Claude is out of room. Carrying on
