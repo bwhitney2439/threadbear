@@ -14,7 +14,7 @@ import type { RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
 import type { ProcessRegistry } from '../../proc.ts';
 import type { AdapterOutput, AgentAdapter, AgentSession, RewindRequest, RewindResult, SessionSink, StartSessionOptions, TurnResult, UseResetResult, UserInput } from '../types.ts';
-import { RewindRefusedError, SessionNotFoundError } from '../types.ts';
+import { RewindRefusedError, SessionHeldElsewhereError, SessionNotFoundError } from '../types.ts';
 import { CODEX_END_TURN_NUDGE, endTurnTaken } from '../../needs.ts';
 import { fileContext, type NormalizerContext } from '../context.ts';
 import {
@@ -459,6 +459,7 @@ export class CodexAdapter implements AgentAdapter {
         try {
           await p.request('thread/resume', { threadId: req.sessionId, excludeTurns: true });
         } catch (e) {
+          if (HELD_ELSEWHERE.test(errText(e))) throw new SessionHeldElsewhereError();
           if (!/archived/i.test(errText(e))) throw e;
           await p.request('thread/unarchive', { threadId: req.sessionId });
           await p.request('thread/resume', { threadId: req.sessionId, excludeTurns: true });
@@ -625,6 +626,10 @@ function inputItems(input: UserInput): UserInputItem[] {
 
 const CLOSING_RESUME = /is closing; retry thread\/resume/i;
 const CLOSING_TURN = /is closing; retry after the thread is closed/i;
+// Codex's writer lock (~/.codex/thread-writer-locks): another app-server has
+// the thread loaded, the ChatGPT app's for one.
+const HELD_ELSEWHERE = /already has an active writer/i;
+const HELD_TRIES = 3;
 const NOT_FOUND = /no rollout found|thread not found|no such thread|unknown thread|does not exist/i;
 
 function errText(e: unknown): string {
@@ -941,6 +946,7 @@ export class CodexSession implements AgentSession {
   private async resume(params: ThreadResumeParams): Promise<ThreadStartResponse> {
     this.resumePending = true;
     let unarchived = false;
+    let held = 0;
     let wait = this.t.closingRetryStartMs;
     const deadline = this.now() + this.t.closingRetryForMs;
     try {
@@ -959,6 +965,17 @@ export class CodexSession implements AgentSession {
             unarchived = true;
             await this.proc.request('thread/unarchive', { threadId: params.threadId });
             continue;
+          }
+          if (HELD_ELSEWHERE.test(msg)) {
+            // A process that is just closing lets go within a moment; an
+            // app that has the thread open keeps it for hours.
+            if (held++ < HELD_TRIES) {
+              await sleep(wait);
+              wait *= 2;
+              continue;
+            }
+            this.deps.log.warn('another program has the codex thread open', { threadId: this.opts.threadId, error: msg });
+            throw new SessionHeldElsewhereError();
           }
           if (NOT_FOUND.test(msg)) throw new SessionNotFoundError(`The Codex thread to resume wasn't found (${msg}).`);
           throw e;

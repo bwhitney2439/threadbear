@@ -15,7 +15,7 @@ import { TOOL_GUIDANCE } from '../../src/adapters/codex/tools.ts';
 import type { CodexNormalizerLike } from '../../src/adapters/codex/types.ts';
 import { CodexNormalizer } from '../../src/adapters/codex/normalize.ts';
 import type { NormalizerContext } from '../../src/adapters/context.ts';
-import { SessionNotFoundError, type AdapterOutput, type QuestionRequest, type SessionSink, type StartSessionOptions, type ToolApprovalAnswer, type ToolApprovalRequest, type TurnResult } from '../../src/adapters/types.ts';
+import { SessionHeldElsewhereError, SessionNotFoundError, type AdapterOutput, type QuestionRequest, type SessionSink, type StartSessionOptions, type ToolApprovalAnswer, type ToolApprovalRequest, type TurnResult } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Account } from '../../src/protocol.ts';
@@ -298,6 +298,33 @@ test('a thread that is gone ends the session with SessionNotFoundError', async (
   h.conn.fail(req.id, -32600, 'no rollout found for thread id th-gone');
   const e = await h.rec.exited;
   assert.ok(e instanceof SessionNotFoundError);
+  await h.conn.closed;
+});
+
+test('a thread another program is writing is tried again, in case that program was just closing', async () => {
+  const h = await open({ resume: true, sessionId: 'th-old' });
+  const first = await h.conn.request('thread/resume');
+  h.conn.fail(first.id, -32600, 'thread th-old already has an active writer');
+  const second = await h.conn.request('thread/resume');
+  h.conn.respond(second.id, threadResult('th-old'));
+  await waitFor(() => h.rec.kinds().includes('session'));
+  assert.equal(h.rec.exitCount(), 0);
+  await h.session.end();
+});
+
+// 31 Dec 2026: the ChatGPT app had a thread's Codex session open for hours,
+// and all its owner saw was "thread 01a2... already has an active writer".
+test('a thread another program keeps open ends the session saying which app to quit', async () => {
+  const h = await open({ resume: true, sessionId: 'th-old' });
+  for (let i = 0; i < 4; i++) {
+    const req = await h.conn.request('thread/resume');
+    h.conn.fail(req.id, -32600, 'thread th-old already has an active writer');
+  }
+  const e = await h.rec.exited;
+  assert.ok(e instanceof SessionHeldElsewhereError);
+  assert.match(e.message, /ChatGPT app/);
+  assert.match(e.message, /send your message again/);
+  assert.doesNotMatch(e.message, /active writer|th-old/);
   await h.conn.closed;
 });
 

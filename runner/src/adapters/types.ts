@@ -295,6 +295,16 @@ export type UserInput = { persistentOnce?: true; fastOnce?: true; id?: string; t
 // Passed to SessionSink.exited when the session to resume doesn't
 // exist (never started, deleted in the CLI's own app, a moved home): the
 // runner then starts a fresh session once, with a handoff note.
+// Another program has the session open for writing (Codex lets one program
+// write a thread at a time, and the ChatGPT app opens threads it didn't
+// start). The message is what the thread's owner reads, so it says what to do.
+export class SessionHeldElsewhereError extends Error {
+  constructor(message = 'Another app on this computer has this Codex chat open, most likely the ChatGPT app. Quit that app, then send your message again.') {
+    super(message);
+    this.name = 'SessionHeldElsewhereError';
+  }
+}
+
 export class SessionNotFoundError extends Error {
   constructor(message = 'The session to resume was not found.') {
     super(message);
